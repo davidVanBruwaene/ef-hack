@@ -2,7 +2,7 @@
 import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { PS_COMPONENTS_BODY, createSignedFetch } from '@aauth/agent'
-import { fetch as httpSigFetch } from '@hellocoop/httpsig'
+import { fetch as httpSigFetch, parseDictionary } from '@hellocoop/httpsig'
 import { DWK, SIGNING_ALG, TOKEN_TYP, parseRequirementHeader } from '@aauth/protocol'
 import { SignJWT, decodeJwt } from 'jose'
 import { agentSession } from './agent.mjs'
@@ -223,6 +223,30 @@ const CASES = {
     const why = r.headers['signature-error'] ?? ''
     t.must(/error=invalid_input/.test(why) && why.includes('"content-type"'), `name invalid_input and content-type in Signature-Error (§11.9.1); got "${why}"`)
     return `${r.status} ${why}`
+  },
+
+  short_input: async t => {
+    const { signingKey, signatureKey } = await session.getKeyMaterial()
+    const seen = []
+    for (const [url, need] of [[meta.mission_endpoint, ['@path', 'content-digest', 'content-type']], [`${RESOURCE}/mcp`, ['@path', 'content-digest']]]) {
+      const body = json({ jsonrpc: '2.0', id: 1, method: 'ping', description: text('short input') })
+      const keyed = await httpSigFetch(url, { ...body, signingKey, signatureKey, components: ['@method', 'signature-key'], contentDigest: 'omit', dryRun: true })
+      const { headers } = await httpSigFetch(url, { ...body, signingKey, signatureKey, components: ['@method'], contentDigest: 'omit', dryRun: true })
+      // The library sends Signature-Key only when it is covered; carry it over so the PS reaches its coverage check.
+      headers.set('signature-key', keyed.headers.get('signature-key'))
+      const r = await capture(await fetch(url, { method: 'POST', headers, body: body.body }))
+      if (r.status === 202) pendingOf(r, url)
+      const why = r.headers['signature-error'] ?? ''
+      t.must(r.status === 401 && /error=invalid_input/.test(why), `refuse a body signed over @method alone with 401 and Signature-Error invalid_input; ${url} got ${r.status} "${why}"`)
+      const missing = need.filter(c => !why.includes(`"${c}"`))
+      t.must(!missing.length, `name every component a body needs in one Signature-Error, so a client that follows it succeeds (§11.9.1); ${url} left out ${missing.join(', ')}: "${why}"`)
+      const named = (parseDictionary(why).get('required_input')?.[0] ?? []).map(([c]) => c)
+      const again = await capture(await httpSigFetch(url, { ...body, signingKey, signatureKey, components: named, contentDigest: named.includes('content-digest') ? 'require' : 'omit' }))
+      if (again.status === 202) pendingOf(again, url)
+      t.must(again.body?.error !== 'invalid_signature', `accept a signature over exactly what Signature-Error named; ${url} got ${again.status} ${again.body?.error} "${again.headers['signature-error'] ?? ''}"`)
+      seen.push(why)
+    }
+    return seen.join(' | ')
   },
 
   forged_key: async t => {
@@ -518,7 +542,7 @@ const CASES = {
 async function cleanUp() {
   const { missions = [], reviews = [] } = await bobApi('/state')
   const codes = new Set(opened.map(p => p.code))
-  for (const m of missions) if (m.status === 'pending' && codes.has(m.code)) await bobApi(`/missions/${m.id}`, { decision: 'deny' })
+  for (const m of missions) if (m.status === 'pending' && codes.has(m.code)) await bobApi(`/missions/${m.id}`, { decision: 'deny', code: m.code })
   for (const r of reviews) if (r.status === 'pending' && codes.has(r.code)) await bobApi(`/reviews/${r.id}`, { decision: 'deny' })
 }
 
