@@ -60,6 +60,7 @@ export function openBobState() {
     expired: m => Date.parse(m.expires_at) <= Date.now(),
     // The log decide() reads: its decisions and the member's answers for this mission, oldest first.
     checkLog: () => checkChain(s.log),
+    logEntries: () => s.log,
     missionLog: s256 => s.log.filter(e => e.mission_s256 === s256 && e.act),
 
     useCode(x) { x.code_used_at = now(); changed() },

@@ -8,7 +8,8 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { RULES, consoleToken, openState, requesterId, slug, tokenMatches } from './alice-state.mjs'
 import { PORTS, PS, RESOURCE } from './config.mjs'
 import { isMain, json, listen, logger, readBody, short } from './http.mjs'
-import { resourceKey } from './keys.mjs'
+import { CHECKPOINT_PATH, checkpointBody } from './checkpoint.mjs'
+import { logKey, resourceKey } from './keys.mjs'
 import { routeTestHostsToLoopback } from './loopback.mjs'
 import { openPeople } from './people.mjs'
 import { psApi } from './ps-api.mjs'
@@ -477,7 +478,8 @@ async function consoleApi(req, res, url, token) {
 export async function startAlice() {
   routeTestHostsToLoopback()
   const key = await resourceKey()
-  const jwks = { keys: [key.publicJwk] }
+  const checkpointKey = await logKey('alice')
+  const jwks = { keys: [key.publicJwk, checkpointKey.publicJwk] }
   const sign = (payload, header) => new SignJWT(payload).setProtectedHeader(header).sign(key.privateKey)
   const token = consoleToken()
 
@@ -487,6 +489,10 @@ export async function startAlice() {
       return json(res, 200, { issuer: RESOURCE, name: people ? 'The people network' : `${first}'s context`, jwks_uri: `${RESOURCE}/jwks.json`, additional_signature_components: ['content-digest'] })
     }
     if (url.pathname === '/jwks.json') return json(res, 200, jwks)
+    if (url.pathname === CHECKPOINT_PATH && req.method === 'GET') {
+      const body = await checkpointBody(checkpointKey, RESOURCE, 'disclosures', state.disclosureLog())
+      return body ? json(res, 200, body, { 'cache-control': 'no-store' }) : json(res, 500, { error: 'log_broken' })
+    }
     if (url.pathname.startsWith('/api/')) return consoleApi(req, res, url, token)
     if (url.pathname !== '/mcp') return json(res, 404, { error: 'not_found' })
     // Stateless MCP: no standalone SSE stream and no session to delete.

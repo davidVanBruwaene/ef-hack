@@ -9,11 +9,20 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const TMP = mkdtempSync(join(tmpdir(), 'alice-state-check-'))
 process.env.AAUTH_DATA_DIR = TMP
 const { WRITE_PENDING_MS, openState } = await import('./alice-state.mjs')
-const { checkChain, link } = await import('./chain.mjs')
+const { FORMAT, canonical, checkChain, link } = await import('./chain.mjs')
+const { checkpointBody, verifyLog } = await import('./checkpoint.mjs')
+const { newKey } = await import('./keys.mjs')
+const { SignJWT } = await import('jose')
+const { SIGNING_ALG } = await import('@aauth/protocol')
 const { sha256 } = await import('./store.mjs')
 
 const check = (ok, what) => { if (!ok) throw new Error(what) }
 const aged = ms => new Date(Date.now() - ms).toISOString()
+const ISS = 'https://ps.example'
+const strip = list => list.map(({ hash, prev, v, ...e }) => e)
+// RFC 8785 §3.2.2 input and §3.2.3 output.
+const JCS_IN = String.raw`{"numbers":[333333333.33333329,1E30,4.50,2e-3,0.000000000000000000000000001],"string":"\u20ac$\u000F\u000aA'\u0042\u0022\u005c\\\"\/","literals":[null,true,false]}`
+const JCS_OUT = String.raw`{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`
 const change = n => ({ owner: 'dana', requester: 'r_x', agent: 'aauth:a@x', mission_s256: 'm', item_id: null, before: null, after: { label: `L${n}`, value: `https://x.example/${n}`, rule: 'everyone' }, reason: '', asked: true })
 
 let failed = 0
@@ -42,6 +51,72 @@ const cases = {
     check(checkChain(legacy).ok, `a log chained after unhashed rows does not verify: ${JSON.stringify(checkChain(legacy))}`)
     legacy.splice(1, 1)
     check(!checkChain(legacy).ok, 'dropping a chained row went unnoticed')
+  },
+  canonical_format: () => {
+    check(canonical(JSON.parse(JCS_IN)) === JCS_OUT, `canonical() does not match RFC 8785's example: ${canonical(JSON.parse(JCS_IN))}`)
+    const list = [{ at: 't0', event: 'proposed' }]
+    link(list, { at: 't1', event: 'approved', detail: { z: 1, a: [2, { y: null, b: 'é' }] } })
+    check(list[1].v === FORMAT, `a new entry is not format ${FORMAT}: ${JSON.stringify(list[1])}`)
+    // Another serializer may write the keys in any order; a format-2 entry still verifies.
+    list[1] = Object.fromEntries(Object.entries(list[1]).reverse())
+    check(checkChain(list).ok, `a format-${FORMAT} entry stops verifying once its keys are reordered`)
+    const legacy = structuredClone(list)
+    const { hash, v, ...body } = { at: 't2', tool: 'x', prev: list[1].hash }
+    legacy.push({ ...body, hash: sha256(body.prev + JSON.stringify(body)) })
+    check(!checkChain(legacy).ok, `an earlier-format entry after a format-${FORMAT} one verified`)
+  },
+  checkpoint: async () => {
+    const key = await newKey('test-log-1')
+    const jwks = { keys: [key.publicJwk] }
+    const list = [{ at: 't0', event: 'before chaining' }]
+    const unchained = await checkpointBody(key, ISS, 'log', list)
+    for (const n of [1, 2, 3]) link(list, { at: `t${n}`, event: 'supervised', n })
+    const early = await checkpointBody(key, ISS, 'log', list.slice(0, 3))
+    const late = await checkpointBody(key, ISS, 'log', list)
+    check(late.length === 4 && late.first_chained === 1 && late.head === list[3].hash, `the checkpoint claims ${JSON.stringify(late)}`)
+    link(list, { at: 't4', event: 'supervised', n: 4 })
+    const all = await verifyLog(list, [unchained.checkpoint, early.checkpoint, late.checkpoint], jwks, ISS, 'log')
+    check(all.ok, `a log that only grew fails its checkpoints: ${all.problems.join('; ')}`)
+    const other = { keys: [(await newKey('test-log-1')).publicJwk] }
+    for (const [what, r] of [
+      ['another key', await verifyLog(list, [late.checkpoint], other, ISS, 'log')],
+      ['another issuer', await verifyLog(list, [late.checkpoint], jwks, 'https://other.example', 'log')],
+      ['another log', await verifyLog(list, [late.checkpoint], jwks, ISS, 'disclosures')],
+    ]) check(!r.ok, `a checkpoint checked against ${what} verified`)
+    const undated = await new SignJWT({ log: 'log', length: 4, first_chained: 1, head: list[3].hash, prefix: late.prefix }).setProtectedHeader({ alg: SIGNING_ALG, kid: key.kid, typ: 'log-checkpoint+jwt' }).setIssuer(ISS).sign(key.privateKey)
+    const r = await verifyLog(list, [undated], jwks, ISS, 'log')
+    check(!r.ok && /"iat" claim/.test(r.problems.join()), `a checkpoint without iat gave ${JSON.stringify(r.problems)}`)
+  },
+  tampering: async () => {
+    const key = await newKey('test-log-1')
+    const jwks = { keys: [key.publicJwk] }
+    const list = []
+    for (const n of [1, 2, 3, 4]) link(list, { at: `t${n}`, tool: 'search_context', disclosed: [`i${n}`] })
+    const { checkpoint } = await checkpointBody(key, ISS, 'disclosures', list)
+    const edited = strip(list)
+    edited[1].disclosed = ['forged']
+    const rechained = []
+    for (const e of strip(list)) link(rechained, e.at === 't2' ? { ...e, disclosed: ['forged'] } : e)
+    for (const [what, t] of [['every hash stripped and an entry edited', edited], ['an entry edited and re-chained', rechained], ['the newest entry dropped', list.slice(0, 3)]]) {
+      check(checkChain(t).ok, `the chain alone already catches ${what}`)
+      const r = await verifyLog(t, [checkpoint], jwks, ISS, 'disclosures')
+      check(!r.ok, `a checkpoint did not catch ${what}`)
+    }
+    // Rows from before chaining have no hash of their own; the checkpoint's prefix covers them, signed with hashing begun or not.
+    const mixed = [{ at: 'u0', event: 'proposed', n: 0 }, { at: 'u1', event: 'approved', n: 1 }]
+    const unchained = await checkpointBody(key, ISS, 'log', mixed)
+    link(mixed, { at: 't2', event: 'supervised', n: 2 })
+    const chained = await checkpointBody(key, ISS, 'log', mixed)
+    link(mixed, { at: 't3', event: 'supervised', n: 3 })
+    check((await verifyLog(mixed, [unchained.checkpoint, chained.checkpoint], jwks, ISS, 'log')).ok, 'a log that started hashing after a checkpoint fails it')
+    for (const [what, edit] of [['an unhashed row edited', t => { t[0].n = 99 }], ['two unhashed rows swapped', t => { [t[0], t[1]] = [t[1], t[0]] }], ['an unhashed row replaced', t => { t[1] = { at: 'u1', event: 'denied', n: 1 } }]]) {
+      for (const [when, cp] of [['before hashing began', unchained], ['after', chained]]) {
+        const t = structuredClone(mixed)
+        edit(t)
+        check(checkChain(t).ok, `the chain alone already catches ${what}`)
+        check(!(await verifyLog(t, [cp.checkpoint], jwks, ISS, 'log')).ok, `a checkpoint signed ${when} did not catch ${what}`)
+      }
+    }
   },
   expires: s => {
     const w = s.proposeWrite(change(1))
@@ -97,7 +172,7 @@ const cases = {
 try {
   const state = openState(new URL('./alice.json', import.meta.url))
   for (const [name, run] of Object.entries(cases)) {
-    try { run(state); console.log(`✓ ${name}`) } catch (err) { failed++; console.log(`✗ ${name}: ${err.message}`) }
+    try { await run(state); console.log(`✓ ${name}`) } catch (err) { failed++; console.log(`✗ ${name}: ${err.message}`) }
   }
 } finally {
   rmSync(TMP, { recursive: true, force: true })

@@ -55,7 +55,7 @@ The checks need no mission of their own. Each run proposes one and approves it a
 
 | Command | Case | Expected result |
 |---|---|---|
-| `npm run check` | All thirteen cases below, in order, under one fresh mission, then checks that each disclosure under it carries the signed request and an auth token `jti` the person server logged issuing | `✓ binding` and `all 13 passed` |
+| `npm run check` | All thirteen cases below, in order, under one fresh mission, then checks that each disclosure under it carries the signed request and an auth token `jti` the person server logged issuing, and that each server's whole log matches the checkpoint it signs | `✓ binding`, two `✓ checkpoint` lines and `all 13 passed` |
 | `node client-check.mjs everyone` | Two Everyone items | Both come back |
 | `node client-check.mjs ask` | An Ask-me item | The call waits; the script answers as Alice (approve) through `/api`; the item comes back |
 | `node client-check.mjs deny` | An Ask-me item | Same, but Alice denies; the item is `declined` |
@@ -70,9 +70,9 @@ The checks need no mission of their own. Each run proposes one and approves it a
 | `node client-check.mjs remembered_deny` | Bob denies an item, then the agent asks again | The supervisor refuses the second call from the log, without asking Bob; `refused_why` cites the earlier denial |
 | `node client-check.mjs ask remembered_deny partial` | One call for an item allowed earlier in the mission and one refused earlier | The first comes back and the second is `refused`, in one answer |
 | `npm run check:gateway` | The hosted MCP endpoint with its own store, world and console server (see [The hosted MCP endpoint](#the-hosted-mcp-endpoint)) | `all 14 passed` |
-| `npm run check:network` | The people network, with its own store and world (see [The people network](#the-people-network)) | `all 13 passed` |
+| `npm run check:network` | The people network, with its own store and world (see [The people network](#the-people-network)), ending with `verify-log.mjs` on its data files | `all 14 passed` |
 | `npm run check:missions` | -11 conformance for missions, signatures and the supervisor, against a running world | `all 26 passed, 3 skipped` (the skipped ones need Jev, or a mission that ends early) |
-| `npm run check:state` | Writes the member never answers expire, writes a restart caught mid-save fail, a bad `ALICE_WRITE_PENDING_S` stops the server, and an edited or dropped log entry breaks the chain, on a throwaway data dir | `all 10 passed` |
+| `npm run check:state` | Writes the member never answers expire, writes a restart caught mid-save fail, a bad `ALICE_WRITE_PENDING_S` stops the server, an edited or dropped log entry breaks the chain, entries hash their RFC 8785 form, and a signed checkpoint catches a log stripped of its hashes, re-chained after an edit, or truncated, on a throwaway data dir | `all 13 passed` |
 
 To run it from Claude Code, approve a mission (`npm run mission`), then write the MCP config for this checkout (`mcp.json` is gitignored):
 
@@ -182,6 +182,21 @@ claude mcp add --transport http parley https://<RP_ID>/mcp
 
 `npm run check:gateway` needs no world or store running. It starts a store on 4790, a world on 4701 to 4703 and a console server on 4731, all on temporary data. It then plays an MCP client through registration, connect, the token endpoint, a mission and two tool calls, then refresh and disconnect. Run `npm ci` in `store/` and build the console first.
 
+## Log checkpoints
+
+Each entry linked into Alice's disclosure log or the person server's log carries `v: 2` and `hash = sha256(JCS(entry without hash))`, where JCS is RFC 8785 and the entry includes `prev`, the previous entry's hash. A verifier in any language with an RFC 8785 library recomputes it. Once an entry is format 2, every later one must be. Entries written before format 2 keep `sha256(prev + JSON.stringify(entry without hash))` and still verify, and unhashed rows may lead a log.
+
+`GET /log/checkpoint` on either server answers `{checkpoint, log, length, first_chained, head, prefix}`. `checkpoint` is a JWT (`typ` `log-checkpoint+jwt`) carrying the same claims plus `iss` and `iat`, signed with a key of its own (`alice-log-1`, `ps-log-1`) published in the server's JWKS next to its token key. It is public: it reveals how many entries a log holds, and nothing in them. A server whose own log does not verify answers `500 log_broken`.
+
+To check a log its operator hands over, against checkpoints kept earlier:
+
+```
+node verify-log.mjs https://parley-alice.puddlecloud.com alice-state.json [checkpoint ...]
+node verify-log.mjs https://parley-bob.puddlecloud.com bob-state.json [checkpoint ...]
+```
+
+It fetches only the named server's metadata and JWKS, and with no checkpoint given, its current checkpoint. Every checkpoint must describe a prefix of the log: its `prefix` is the SHA-256 of the RFC 8785 form of the rows before hashing began (all of them, if none was hashed yet), and its `head` the hash of the entry at `length - 1`. That catches a log stripped of its hashes, re-chained after an edit, cut short, or with an unhashed row edited, swapped or replaced, which the chain alone does not. It exits 1 on any problem. Checked only against the server's current checkpoint, a log shows it is the one the server signs now, not that it was never rewritten: the operator holds the key, so only checkpoints someone kept from earlier prove that. A checkpoint is fetched before the log is copied, since a log may grow after its checkpoint but never shrink.
+
 ## Behind Cloudflare
 
 Each side's ports go out through a Cloudflare Tunnel, and `.env` at the repo root names the public hostnames. Give these tunnels their own config files: changing a tunnel that already serves other hostnames means restarting it.
@@ -248,7 +263,7 @@ The tunnel passes the public hostname through as the `Host` header, and the HTTP
 
 ## Limits
 
-- **Missions.** The person server implements mission creation and approval (§8.1, §8.2) and keeps a log, chained like the disclosure log. Its `proposed`, `person_token`, `person_token_refused` and `supervised` rows carry the same `request`; `person_token` rows carry the issued `person_token_jti`, `supervised` rows the `resource_token_jti` and `presented_token_jti`, and each issued auth token gets an `auth_token` row with its `auth_token_jti`, which is the `token_jti` in Alice's disclosure entries. Neither log is signed or anchored outside its server, so whoever runs the server can rewrite a whole chain. It returns no `person_tokens` in the approval response, since minting them needs a request the agent signed, and it offers no clarification chat. Missions last 24 hours.
+- **Missions.** The person server implements mission creation and approval (§8.1, §8.2) and keeps a log, chained like the disclosure log. Its `proposed`, `person_token`, `person_token_refused` and `supervised` rows carry the same `request`; `person_token` rows carry the issued `person_token_jti`, `supervised` rows the `resource_token_jti` and `presented_token_jti`, and each issued auth token gets an `auth_token` row with its `auth_token_jti`, which is the `token_jti` in Alice's disclosure entries. Both logs have signed checkpoints (see [Log checkpoints](#log-checkpoints)); neither is anchored outside its server yet, so the operator, who holds the checkpoint key, can still sign a rewritten log, and only someone who kept an earlier checkpoint can prove it. It returns no `person_tokens` in the approval response, since minting them needs a request the agent signed, and it offers no clarification chat. Missions last 24 hours.
 - **Members' sign-in.** A member answers in the console with their store passkey, or a script answers with the console token. An agent running on the machine that runs the person server can read `.keys/bob-console-token`, and so answer for its member. A person server on its own host closes that.
 - **The local proxy's identity.** `proxy.mjs` signs as one agent, `aauth:claude@<agent host>`, so the first member to approve its mission owns it. Each hosted connection is an agent of its own, and AAuth agents from other providers bring their own identity.
 - **Hosted clients.** Each hosted agent product decides whether it accepts a custom remote MCP server; `check:gateway` plays a generic MCP client, not any particular product.

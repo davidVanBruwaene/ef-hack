@@ -1,0 +1,57 @@
+// Checks a log a server's operator handed over against that server's signed checkpoints. Usage: node verify-log.mjs <server> <state.json> [checkpoint ...]
+import { readFileSync, existsSync } from 'node:fs'
+import { CHECKPOINT_PATH, verifyLog } from './checkpoint.mjs'
+import { routeTestHostsToLoopback } from './loopback.mjs'
+
+routeTestHostsToLoopback()
+const [server, file, ...given] = process.argv.slice(2)
+const fail = (why, code = 1) => { console.log(`✗ ${why}`); process.exit(code) }
+if (!server || !file) {
+  console.log('usage: node verify-log.mjs <server> <state.json> [checkpoint ...]\n  server: the issuer, e.g. https://parley-alice.puddlecloud.com\n  state.json: alice-state.json (disclosures) or bob-state.json (log)\n  checkpoint: a checkpoint JWS kept earlier, or a file holding one; with none, only the server\'s current one is checked')
+  process.exit(2)
+}
+
+const getJson = async url => {
+  const res = await fetch(url, { redirect: 'error' })
+  if (!res.ok) throw new Error(`${url} answered ${res.status}`)
+  try { return await res.json() } catch { throw new Error(`${url} did not answer JSON`) }
+}
+
+let iss
+try { iss = new URL(server) } catch { fail(`${server} is not a URL`, 2) }
+const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(iss.hostname)
+if (iss.protocol !== 'https:' && !(iss.protocol === 'http:' && loopback)) fail(`${server} must use https`, 2)
+iss = iss.origin
+
+let saved
+try { saved = JSON.parse(readFileSync(file, 'utf8')) } catch (err) { fail(`cannot read ${file}: ${err.message}`, 2) }
+const log = Array.isArray(saved.disclosures) ? 'disclosures' : Array.isArray(saved.log) ? 'log' : null
+if (!log) fail(`${file} holds neither disclosures nor log`, 2)
+
+try {
+  // Only URLs under the issuer the caller named are fetched.
+  let meta
+  for (const doc of ['aauth-resource.json', 'aauth-person.json']) {
+    meta = await getJson(`${iss}/.well-known/${doc}`).catch(() => null)
+    if (meta?.jwks_uri) break
+  }
+  let jwksUrl
+  try { jwksUrl = new URL(meta?.jwks_uri) } catch { fail(`${iss} publishes no jwks_uri`) }
+  if (jwksUrl.origin !== iss) fail(`${iss} names a jwks_uri on another origin, ${jwksUrl.origin}`)
+  const jwks = await getJson(jwksUrl.href)
+  const current = !given.length
+  const checkpoints = current
+    ? [(await getJson(`${iss}${CHECKPOINT_PATH}`)).checkpoint]
+    : given.map(c => existsSync(c) ? readFileSync(c, 'utf8').trim() : c)
+
+  const result = await verifyLog(saved[log], checkpoints, jwks, iss, log)
+  const { chain } = result
+  console.log(`${iss} ${log}: ${saved[log].length} entries, hashed from entry ${chain.first_chained ?? '(none)'}, ${checkpoints.length} checkpoint${checkpoints.length === 1 ? '' : 's'}`)
+  for (const p of result.problems) console.log(`✗ ${p}`)
+  if (!result.ok) fail(`${result.problems.length} problem${result.problems.length === 1 ? '' : 's'}`)
+  console.log('✓ the log matches every checkpoint')
+  // The server signs whatever it holds now, so only checkpoints kept from earlier show the log was not rewritten.
+  if (current) console.log('  that was the server\'s current checkpoint: it shows this is the log the server signs now, not that it was never rewritten; keep checkpoints over time and pass them to prove that')
+} catch (err) {
+  fail(err.message)
+}

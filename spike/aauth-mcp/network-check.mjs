@@ -1,7 +1,7 @@
 // Checks Alice's MCP server on the people network: starts a throwaway store and world on spare ports, registers Alice, Bob and Carol with soft passkeys, and plays Bob's agent. Usage: node network-check.mjs [case ...]
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -337,6 +337,27 @@ const CASES = {
       check(/unknown_person/.test(err ?? ''), `got ${err ?? 'an answer'}`)
       return 'a person id nobody has gets unknown_person'
     })
+  },
+
+  // An auditor handed the data files checks them against each server's signed checkpoint, with verify-log.mjs.
+  async checkpoints() {
+    const seen = []
+    for (const [server, file] of [[WORLD.AAUTH_RESOURCE, 'alice-state.json'], [PS, 'bob-state.json']]) {
+      const body = await (await fetch(`${server}/log/checkpoint`)).json()
+      check(typeof body.checkpoint === 'string' && body.length > 0, `${server}/log/checkpoint answered ${JSON.stringify(body)}`)
+      const verify = (path, cp) => spawnSync(process.execPath, ['verify-log.mjs', server, path, cp], { cwd: HERE, env: process.env, encoding: 'utf8' })
+      const r = verify(join(TMP, 'data', file), body.checkpoint)
+      check(r.status === 0 && /✓ the log matches every checkpoint/.test(r.stdout), `verify-log on ${file} exited ${r.status}: ${r.stdout}${r.stderr}`)
+      const forged = verify(join(TMP, 'data', file), `${body.checkpoint.split('.').slice(0, 2).join('.')}.AAAA`)
+      check(forged.status === 1 && /does not verify/.test(forged.stdout), `verify-log accepted a forged checkpoint: ${forged.stdout}`)
+      const saved = JSON.parse(readFileSync(join(TMP, 'data', file), 'utf8'))
+      saved[body.log] = saved[body.log].slice(0, body.length - 1)
+      writeFileSync(join(TMP, `cut-${file}`), JSON.stringify(saved))
+      const cut = verify(join(TMP, `cut-${file}`), body.checkpoint)
+      check(cut.status === 1 && /fewer than/.test(cut.stdout), `verify-log accepted a log cut short: ${cut.stdout}`)
+      seen.push(`${body.log} ${body.length} entries`)
+    }
+    return `both data files match their server's signed checkpoint (${seen.join(', ')}); a forged checkpoint and a log cut short are refused`
   },
 
   async store_down() {
