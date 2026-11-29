@@ -5,6 +5,15 @@ import { sha256 } from './store.mjs'
 // -11 §10.3 profile: a body is signed through Content-Digest, and at a PS (typedBody) through Content-Type too.
 const PS_BODY_INPUT = ['@method', '@authority', '@path', 'content-type', 'content-digest', 'signature-key']
 
+const BASE_INPUT = ['@method', '@authority', '@path', 'signature-key']
+
+// httpsig names only what its failing check needs, so a client following it on a body would be refused again for content-digest.
+const bodyInput = (e, typedBody) => {
+  if (e?.error !== 'invalid_input') return e
+  const need = new Set([...(e.required_input ?? BASE_INPUT), 'content-digest', ...(typedBody ? ['content-type'] : [])])
+  return { ...e, required_input: [...PS_BODY_INPUT.filter(c => need.has(c)), ...[...need].filter(c => !PS_BODY_INPUT.includes(c))] }
+}
+
 const covered = (req, label) => {
   try { return (parseDictionary(String(req.headers['signature-input'] ?? '')).get(label)?.[0] ?? []).map(([c]) => c) } catch { return [] }
 }
@@ -20,7 +29,7 @@ export async function verifySignedRequest(req, url, raw, { resource, accept, typ
     headers: req.headers,
     body: raw.length ? raw : undefined,
   }, { supportedAlgorithms: ['Ed25519'], requireContentDigest: true })
-  if (!sig.verified || !sig.jwt?.raw) return { error: 'invalid_signature', detail: sig.error ?? 'unsigned request or bad signature', signed, signatureError: sig.signatureError }
+  if (!sig.verified || !sig.jwt?.raw) return { error: 'invalid_signature', detail: sig.error ?? 'unsigned request or bad signature', signed, signatureError: raw.length ? bodyInput(sig.signatureError, typedBody) : sig.signatureError }
   if (typedBody && raw.length && !covered(req, sig.label).includes('content-type')) {
     return { error: 'invalid_signature', detail: 'content-type must be a covered component on a request with a body', signed, signatureError: { error: 'invalid_input', required_input: PS_BODY_INPUT } }
   }
