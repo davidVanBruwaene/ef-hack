@@ -157,6 +157,7 @@ export function openState(seedUrl) {
     waitDecided,
     disclose,
     checkDisclosures: () => checkChain(s.disclosures),
+    disclosureLog: () => s.disclosures,
 
     // An agent's change to its own member's item, held until the member answers in the console.
     proposeWrite(x) {

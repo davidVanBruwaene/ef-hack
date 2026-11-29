@@ -5,7 +5,8 @@ import { consoleToken, openBobState, tokenMatches } from './bob-state.mjs'
 import { AGENT, PORTS, PS } from './config.mjs'
 import { decide } from '../../supervisor/decide.mjs'
 import { isMain, json, listen, logger, readBody, short } from './http.mjs'
-import { agentIdentityKey } from './keys.mjs'
+import { CHECKPOINT_PATH, checkpointBody } from './checkpoint.mjs'
+import { agentIdentityKey, logKey } from './keys.mjs'
 import { routeTestHostsToLoopback } from './loopback.mjs'
 import { badResource, issueAuthToken, issuePersonToken, jwks, subjectFor, verifyPresentedToken, verifyResourceToken } from './ps-tokens.mjs'
 import { verifySignedRequest } from './verify.mjs'
@@ -16,6 +17,9 @@ const apiToken = consoleToken()
 // Members answer in the console, signed in with their store passkey; without one, only /api answers.
 const CONSOLE_URL = process.env.RP_ID ? `https://${process.env.RP_ID.trim()}/` : undefined
 const INTERACT_URL = CONSOLE_URL ?? `${PS}/interact`
+const checkpointKey = await logKey('ps')
+// Token checks use ps-tokens' own set; the published one adds the checkpoint key.
+const published = { keys: [...jwks.keys, { ...checkpointKey.publicJwk, key_ops: ['verify'] }] }
 
 async function startAgentProvider() {
   const identity = await agentIdentityKey()
@@ -329,7 +333,11 @@ async function startPersonServer() {
     const url = new URL(req.url ?? '/', PS)
     const path = url.pathname
     if (path === '/.well-known/aauth-person.json') return metadata(res)
-    if (path === '/aauth/jwks.json') return json(res, 200, jwks, { 'cache-control': 'public, max-age=300' })
+    if (path === '/aauth/jwks.json') return json(res, 200, published, { 'cache-control': 'public, max-age=300' })
+    if (path === CHECKPOINT_PATH && req.method === 'GET') {
+      const body = await checkpointBody(checkpointKey, PS, 'log', state.logEntries())
+      return body ? json(res, 200, body, { 'cache-control': 'no-store' }) : json(res, 500, { error: 'log_broken' })
+    }
     if (path === '/interact' && req.method === 'GET') return interactPage(res, url)
     if (path.startsWith('/api/')) return api(req, res, url)
     if (path === '/mission' && req.method === 'POST') return createMission(req, res, url, await readBody(req))

@@ -29,3 +29,6 @@ export async function persistentKey(name, kid) {
 export const agentIdentityKey = () => persistentKey('agent-identity', 'bob-agent-identity-1')
 
 export const resourceKey = () => persistentKey('alice-resource', 'alice-resource-1')
+
+// Each server signs its log checkpoints with a key of their own, published in the same JWKS as its token key.
+export const logKey = name => persistentKey(`${name}-log`, `${name}-log-1`)

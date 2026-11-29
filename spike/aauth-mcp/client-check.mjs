@@ -5,6 +5,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { consoleToken } from './alice-state.mjs'
 import { DEFAULT_MISSION, LOOPBACK, PORTS, PS, RESOURCE } from './config.mjs'
 import { requestMission } from './missions.mjs'
+import { CHECKPOINT_PATH, verifyLog } from './checkpoint.mjs'
 import { psApi } from './ps-api.mjs'
 import { randomId, sha256 } from './store.mjs'
 
@@ -203,6 +204,19 @@ if (disclosed.length) {
   const unbound = disclosed.filter(d => !/^sha-256=:/.test(d.request?.content_digest ?? '') || !d.request.agent_jkt || !d.request.signature || !issued.has(d.request.token_jti))
   console.log(`${unbound.length ? '✗' : '✓'} binding: ${disclosed.length - unbound.length} of ${disclosed.length} disclosures carry the signed request and an auth token jti the person server issued`)
   if (unbound.length) failed++
+}
+// Each server's whole log, as its operator would hand it over, matches the checkpoint the server signs now.
+for (const [server, meta, log, read] of [
+  [RESOURCE, 'aauth-resource.json', 'disclosures', async () => (await api('/state')).disclosures.reverse()],
+  [PS, 'aauth-person.json', 'log', async () => (await ps.state()).log.reverse()],
+]) {
+  const jwks = await (await fetch((await (await fetch(`${server}/.well-known/${meta}`)).json()).jwks_uri)).json()
+  // Checkpoint first: the log may grow after it, never shrink.
+  const { checkpoint } = await (await fetch(`${server}${CHECKPOINT_PATH}`)).json()
+  const list = await read()
+  const r = await verifyLog(list, [checkpoint], jwks, server, log)
+  console.log(`${r.ok ? '✓' : '✗'} checkpoint: ${server} ${log}, ${list.length} entries, ${r.ok ? 'matches its signed checkpoint' : r.problems.join('; ')}`)
+  if (!r.ok) failed++
 }
 console.log(failed ? `${failed} of ${names.length} failed` : `all ${names.length} passed`)
 process.exitCode = failed ? 1 : 0
