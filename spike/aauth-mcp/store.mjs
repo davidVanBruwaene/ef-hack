@@ -1,6 +1,6 @@
 // Small persistence helpers shared by Alice's and Bob's state: JSON files in .data/ and bearer tokens in .keys/.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { DATA_DIR, KEY_DIR } from './config.mjs'
 
 export const sha256 = data => createHash('sha256').update(data).digest('base64url')
@@ -31,8 +31,12 @@ export function jsonFile(name) {
     save(value) {
       mkdirSync(DATA_DIR, { recursive: true })
       const tmp = new URL(`${name}.tmp`, DATA_DIR)
-      writeFileSync(tmp, JSON.stringify(value, null, 2))
+      const fd = openSync(tmp, 'w')
+      try { writeFileSync(fd, JSON.stringify(value, null, 2)); fsyncSync(fd) } finally { closeSync(fd) }
       renameSync(tmp, path)
+      // The rename is flushed too, so a state already answered from survives a power loss.
+      const dir = openSync(DATA_DIR, 'r')
+      try { fsyncSync(dir) } finally { closeSync(dir) }
     },
   }
 }

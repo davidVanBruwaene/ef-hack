@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { sha256 } from './store.mjs'
 
 // Entries linked from now on carry v: 2 and hash their RFC 8785 form; earlier ones keep sha256(prev + JSON.stringify(body)).
@@ -15,7 +16,8 @@ const hashOf = ({ hash, ...body }) => body.v === FORMAT ? sha256(canonical(body)
 
 // Appends entry to list, hashing it with the previous entry's hash so an edited or dropped entry breaks the chain.
 export function link(list, entry) {
-  const body = { ...entry, v: FORMAT, prev: list.at(-1)?.hash ?? '' }
+  // The salt keeps a published head from confirming guesses: a requester knows almost every other field of its own entry.
+  const body = { ...entry, salt: randomBytes(16).toString('base64url'), v: FORMAT, prev: list.at(-1)?.hash ?? '' }
   const linked = { ...body, hash: hashOf(body) }
   list.push(linked)
   return linked

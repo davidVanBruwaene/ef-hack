@@ -72,7 +72,7 @@ The checks need no mission of their own. Each run proposes one and approves it a
 | `npm run check:gateway` | The hosted MCP endpoint with its own store, world and console server (see [The hosted MCP endpoint](#the-hosted-mcp-endpoint)) | `all 14 passed` |
 | `npm run check:network` | The people network, with its own store and world (see [The people network](#the-people-network)), ending with `verify-log.mjs` on its data files | `all 14 passed` |
 | `npm run check:missions` | -11 conformance for missions, signatures and the supervisor, against a running world | `all 26 passed, 3 skipped` (the skipped ones need Jev, or a mission that ends early) |
-| `npm run check:state` | Writes the member never answers expire, writes a restart caught mid-save fail, a bad `ALICE_WRITE_PENDING_S` stops the server, an edited or dropped log entry breaks the chain, entries hash their RFC 8785 form, and a signed checkpoint catches a log stripped of its hashes, re-chained after an edit, or truncated, on a throwaway data dir | `all 13 passed` |
+| `npm run check:state` | Writes the member never answers expire, writes a restart caught mid-save fail, a bad `ALICE_WRITE_PENDING_S` stops the server, an edited or dropped log entry breaks the chain, entries hash their RFC 8785 form with a random salt so a published head confirms no guess about them, and a signed checkpoint catches a log stripped of its hashes, re-chained after an edit, or truncated, on a throwaway data dir | `all 14 passed` |
 
 To run it from Claude Code, approve a mission (`npm run mission`), then write the MCP config for this checkout (`mcp.json` is gitignored):
 
@@ -184,7 +184,7 @@ claude mcp add --transport http parley https://<RP_ID>/mcp
 
 ## Log checkpoints
 
-Each entry linked into Alice's disclosure log or the person server's log carries `v: 2` and `hash = sha256(JCS(entry without hash))`, where JCS is RFC 8785 and the entry includes `prev`, the previous entry's hash. A verifier in any language with an RFC 8785 library recomputes it. Once an entry is format 2, every later one must be. Entries written before format 2 keep `sha256(prev + JSON.stringify(entry without hash))` and still verify, and unhashed rows may lead a log.
+Each entry linked into Alice's disclosure log or the person server's log carries `v: 2` and `hash = sha256(JCS(entry without hash))`, where JCS is RFC 8785 and the entry includes `prev`, the previous entry's hash. A verifier in any language with an RFC 8785 library recomputes it. Each entry also carries `salt`, 16 random bytes in base64url. A requester knows nearly every field of its own disclosure entry, so without the salt the head of a public checkpoint would let it test guesses, such as which of the ids it named are Only-me items rather than unknown ones. Once an entry is format 2, every later one must be. Entries written before format 2 keep `sha256(prev + JSON.stringify(entry without hash))` and still verify, and unhashed rows may lead a log.
 
 `GET /log/checkpoint` on either server answers `{checkpoint, log, length, first_chained, head, prefix}`. `checkpoint` is a JWT (`typ` `log-checkpoint+jwt`) carrying the same claims plus `iss` and `iat`, signed with a key of its own (`alice-log-1`, `ps-log-1`) published in the server's JWKS next to its token key. It is public: it reveals how many entries a log holds, and nothing in them. A server whose own log does not verify answers `500 log_broken`.
 
