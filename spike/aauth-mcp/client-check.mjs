@@ -171,6 +171,8 @@ async function runCase(name, approved) {
     ])
     if (answer.isError) throw new Error(answer.content?.[0]?.text ?? 'tool error')
     const result = JSON.parse(answer.content[0].text)
+    answers++
+    if (result.receipt) receipts.push(result.receipt)
     const ok = !c.fails && c.pass(result)
     console.log(`${ok ? '✓' : '✗'} ${name}: schema lists ${schema.items.length} items; shared [${Object.keys(result.shared).join(', ')}] declined [${result.declined.join(', ')}] refused [${(result.refused ?? []).join(', ')}] pending [${result.pending.join(', ')}] not_found [${result.not_found.join(', ')}]${said ? `; ${said}` : ''}${bobSaid ? `; ${bobSaid}` : ''}`)
     return ok
@@ -195,6 +197,8 @@ const approved = await requestMission(`${DEFAULT_MISSION} Alice's first name, pe
 console.log(`mission ${approved.s256.slice(0, 8)}… approved by Bob, rules only: "${approved.blob.description}"`)
 const stopBob = bobAllowsTheRest(approved.s256)
 let failed = 0
+let answers = 0
+const receipts = []
 for (const name of names) if (!(await runCase(name, approved))) failed++
 await stopBob()
 // Each disclosure under this run's mission names the signed request it answers, and its token jti is one Bob's person server logged issuing.
@@ -217,6 +221,16 @@ for (const [server, meta, log, read] of [
   const r = await verifyLog(list, [checkpoint], jwks, server, log)
   console.log(`${r.ok ? '✓' : '✗'} checkpoint: ${server} ${log}, ${list.length} entries, ${r.ok ? 'matches its signed checkpoint' : r.problems.join('; ')}`)
   if (!r.ok) failed++
+}
+// Every answer carried a receipt naming its own entry under this mission, and the log as handed over matches each one.
+if (answers) {
+  const jwks = await (await fetch((await (await fetch(`${RESOURCE}/.well-known/aauth-resource.json`)).json()).jwks_uri)).json()
+  const list = (await api('/state')).disclosures.reverse()
+  const own = new Set(receipts.filter(r => list[r.index]?.mission_s256 === approved.s256 && list[r.index]?.tool === 'search_context').map(r => r.index))
+  const r = await verifyLog(list, receipts, jwks, RESOURCE, 'disclosures')
+  const ok = receipts.length === answers && own.size === receipts.length && r.ok
+  console.log(`${ok ? '✓' : '✗'} receipts: ${receipts.length} of ${answers} answers carry one, ${own.size} name an entry of their own under this mission, ${r.ok ? 'and the log matches each' : r.problems.join('; ')}`)
+  if (!ok) failed++
 }
 console.log(failed ? `${failed} of ${names.length} failed` : `all ${names.length} passed`)
 process.exitCode = failed ? 1 : 0

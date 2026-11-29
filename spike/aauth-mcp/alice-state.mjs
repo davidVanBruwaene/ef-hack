@@ -138,9 +138,11 @@ export function openState(seedUrl) {
     if (late.length) changed()
   }
 
+  // Returns the entry's index in the log, which a receipt names.
   function disclose(entry) {
     link(s.disclosures, { at: now(), ...entry })
     changed()
+    return s.disclosures.length - 1
   }
 
   return {
