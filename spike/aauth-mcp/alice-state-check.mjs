@@ -65,6 +65,22 @@ const cases = {
     legacy.push({ ...body, hash: sha256(body.prev + JSON.stringify(body)) })
     check(!checkChain(legacy).ok, `an earlier-format entry after a format-${FORMAT} one verified`)
   },
+  salted: () => {
+    // A requester knows its own entry but for which of the ids it named are hidden; it tries every split against the head.
+    const named = ['a', 'b', 'c']
+    const entry = hidden => ({ at: 't1', requester: 'r_x', tool: 'search_context', disclosed: [], withheld: hidden, decisions: Object.fromEntries(hidden.map(id => [id, 'hidden'])) })
+    const splits = [...Array(2 ** named.length).keys()].map(m => named.filter((_, i) => m >> i & 1))
+    const list = []
+    link(list, entry(['b']))
+    const { salt, hash, prev } = list[0]
+    const guess = withSalt => splits.filter(h => sha256(canonical({ ...entry(h), ...(withSalt ? { salt } : {}), v: FORMAT, prev })) === hash)
+    check(/^[\w-]{22}$/.test(salt ?? ''), `a new entry carries no 16-byte salt: ${JSON.stringify(list[0])}`)
+    check(guess(true).map(h => h.join()).join('|') === 'b', 'the hash is not that of the entry with its salt')
+    check(guess(false).length === 0, 'the head confirms which ids are hidden to someone without the salt')
+    const twice = []
+    link(twice, { ...entry(['b']), salt: list[0].salt })
+    check(twice[0].salt !== list[0].salt && twice[0].hash !== list[0].hash, 'a caller chose the salt, or the same entry hashed the same twice')
+  },
   checkpoint: async () => {
     const key = await newKey('test-log-1')
     const jwks = { keys: [key.publicJwk] }
