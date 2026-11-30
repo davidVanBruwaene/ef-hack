@@ -150,6 +150,16 @@ async function aauthGate(req, url, raw, message, key, sign) {
 const text = body => ({ content: [{ type: 'text', text: JSON.stringify(body, null, 2) }] })
 const failure = (error, description, extra = {}) => ({ ...text({ error, error_description: description, ...extra }), isError: true })
 
+let checkpointKey
+// The signed checkpoint covering the log entry at index, for the agent to keep: a later log without that entry contradicts it.
+// The entry is already logged, so a failure here must not fail the answer.
+async function receiptFor(index) {
+  if (index < 0) return {}
+  const body = await checkpointBody(checkpointKey, RESOURCE, 'disclosures', state.disclosureLog()).catch(err => { log(`✗ no receipt for entry ${index}: ${err.message}`); return null })
+  if (!body) log(`✗ no receipt for entry ${index}: the disclosure log does not verify`)
+  return body ? { receipt: { log: 'disclosures', index, checkpoint: body.checkpoint } } : {}
+}
+
 // search_context for one owner's items: alice.json's, or a member's from the store.
 async function answerSearch({ requester, agent, mission, scopes, refused, ids, query, reason, list, request }) {
   const key = item => item.item_id ?? item.id
@@ -190,7 +200,7 @@ async function answerSearch({ requester, agent, mission, scopes, refused, ids, q
     ...results.map(r => [key(r.item), r.by ?? r.state]),
     ...found.hidden.map(id => [id, 'hidden']),
   ])
-  state.disclose({
+  const index = state.disclose({
     ...(list.owner ? { owner: list.owner } : {}),
     requester: requester.id,
     agent,
@@ -205,7 +215,7 @@ async function answerSearch({ requester, agent, mission, scopes, refused, ids, q
     request,
   })
   log(`4. ${requester.label} from ${list.name}: shared [${Object.keys(shared).join(', ')}]; declined [${out.declined.join(', ')}]; refused by the requester's side [${out.refused.join(', ')}]; pending [${out.pending.join(', ')}]; hidden [${found.hidden.join(', ')}]`)
-  return text(out)
+  return text({ ...out, ...await receiptFor(index) })
 }
 
 // Saves against the item as it is now: a repeat that already landed is not saved twice, and an item edited since it was asked is left alone.
@@ -234,7 +244,7 @@ async function applyWrite(w) {
   const done = state.settleWrite(w.id, r)
   const name = writtenId(done) ?? w.after.label
   state.disclose({
-    owner: w.owner, requester: w.requester, agent: w.agent, mission_s256: w.mission_s256, tool: 'update_context',
+    owner: w.owner, requester: w.requester, agent: w.agent, mission_s256: w.mission_s256, tool: 'update_context', write_id: w.id,
     query: `${w.item_id ? 'change' : 'add'} ${name}`, disclosed: [], withheld: [],
     decided_by: w.asked ? 'owner' : 'rule', reason: w.reason ?? '', decisions: { [name]: done.status }, request: w.request ?? null,
   })
@@ -244,13 +254,15 @@ async function applyWrite(w) {
 
 const writtenId = w => w.saved_id ?? w.item_id ?? null
 
-function writeAnswer(w) {
+// A saved or failed write was logged, so its answer carries a receipt for that entry; repeats of the write get the same one.
+async function writeAnswer(w) {
   const item = { id: writtenId(w), label: w.after.label, value: w.after.value, rule: w.after.rule }
-  if (w.status === 'saved') return text({ status: 'saved', write_id: w.id, item })
+  const r = w.status === 'saved' || w.status === 'failed' ? await receiptFor(state.disclosureLog().findLastIndex(d => d.write_id === w.id)) : {}
+  if (w.status === 'saved') return text({ status: 'saved', write_id: w.id, item, ...r })
   if (w.status === 'denied') return text({ status: 'declined', write_id: w.id, item, note: 'Your member declined this change.' })
   if (w.status === 'expired') return text({ status: 'expired', write_id: w.id, item, note: 'Your member did not answer in time. Call update_context again to ask again.' })
   if (w.status === 'approved') return text({ status: 'approved', write_id: w.id, item, note: 'Your member approved this change and it is being saved. Call update_context again with the same arguments in a moment.' })
-  if (w.status === 'failed') return failure(w.error ?? 'write_failed', WRITE_FAILURES[w.error] ?? `The store did not save it: ${w.error}.`, { write_id: w.id })
+  if (w.status === 'failed') return failure(w.error ?? 'write_failed', WRITE_FAILURES[w.error] ?? `The store did not save it: ${w.error}.`, { write_id: w.id, ...r })
   return text({ status: 'pending', write_id: w.id, item, note: 'Your member has not answered in their Parley console yet. Call update_context again with the same arguments later.' })
 }
 
@@ -478,7 +490,7 @@ async function consoleApi(req, res, url, token) {
 export async function startAlice() {
   routeTestHostsToLoopback()
   const key = await resourceKey()
-  const checkpointKey = await logKey('alice')
+  checkpointKey = await logKey('alice')
   const jwks = { keys: [key.publicJwk, checkpointKey.publicJwk] }
   const sign = (payload, header) => new SignJWT(payload).setProtectedHeader(header).sign(key.privateKey)
   const token = consoleToken()

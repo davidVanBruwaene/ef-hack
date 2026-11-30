@@ -31,14 +31,16 @@ export async function readCheckpoint(jws, jwks, iss, log) {
   return c
 }
 
-// Checks list against every checkpoint: each must describe a prefix of it, its unhashed rows and its last hash alike.
+// Checks list against every checkpoint: each must describe a prefix of it, its unhashed rows and its last hash alike. A receipt ({log, index, checkpoint}) counts as its checkpoint and must also cover its entry.
 export async function verifyLog(list, checkpoints, jwks, iss, log) {
   const chain = checkChain(list)
   const problems = chain.ok ? [] : [`the chain breaks at entry ${chain.broken_at}`]
-  for (const jws of checkpoints) {
+  for (const given of checkpoints) {
+    const receipt = typeof given === 'string' ? null : given
     let c
-    try { c = await readCheckpoint(jws, jwks, iss, log) } catch (err) { problems.push(`a checkpoint does not verify: ${err.message}`); continue }
+    try { c = await readCheckpoint(receipt ? receipt.checkpoint : given, jwks, iss, log) } catch (err) { problems.push(`a ${receipt ? 'receipt' : 'checkpoint'} does not verify: ${err.message}`); continue }
     const when = new Date(c.iat * 1000).toISOString()
+    if (receipt && !(receipt.log === log && count(receipt.index) && receipt.index < c.length)) problems.push(`a receipt names entry ${receipt.index} of "${receipt.log}", which the checkpoint signed at ${when} does not cover`)
     if (c.length > list.length) { problems.push(`the log has ${list.length} entries, fewer than the ${c.length} signed at ${when}`); continue }
     if (prefixOf(list, c.first_chained ?? c.length) !== c.prefix) problems.push(`the entries before ${c.first_chained === null ? `entry ${c.length}` : `hashing began at entry ${c.first_chained}`} are not the ones signed at ${when}`)
     if (c.head !== null && list[c.length - 1].hash !== c.head) problems.push(`entry ${c.length - 1} is not the one signed at ${when}`)

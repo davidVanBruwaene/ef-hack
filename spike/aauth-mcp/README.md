@@ -55,7 +55,7 @@ The checks need no mission of their own. Each run proposes one and approves it a
 
 | Command | Case | Expected result |
 |---|---|---|
-| `npm run check` | All thirteen cases below, in order, under one fresh mission, then checks that each disclosure under it carries the signed request and an auth token `jti` the person server logged issuing, and that each server's whole log matches the checkpoint it signs | `✓ binding`, two `✓ checkpoint` lines and `all 13 passed` |
+| `npm run check` | All thirteen cases below, in order, under one fresh mission, then checks that each disclosure under it carries the signed request and an auth token `jti` the person server logged issuing, that each server's whole log matches the checkpoint it signs, and that every answer carried a receipt for its own entry | `✓ binding`, two `✓ checkpoint` lines, `✓ receipts` and `all 13 passed` |
 | `node client-check.mjs everyone` | Two Everyone items | Both come back |
 | `node client-check.mjs ask` | An Ask-me item | The call waits; the script answers as Alice (approve) through `/api`; the item comes back |
 | `node client-check.mjs deny` | An Ask-me item | Same, but Alice denies; the item is `declined` |
@@ -72,7 +72,7 @@ The checks need no mission of their own. Each run proposes one and approves it a
 | `npm run check:gateway` | The hosted MCP endpoint with its own store, world and console server (see [The hosted MCP endpoint](#the-hosted-mcp-endpoint)) | `all 14 passed` |
 | `npm run check:network` | The people network, with its own store and world (see [The people network](#the-people-network)), ending with `verify-log.mjs` on its data files | `all 14 passed` |
 | `npm run check:missions` | -11 conformance for missions, signatures and the supervisor, against a running world | `all 26 passed, 3 skipped` (the skipped ones need Jev, or a mission that ends early) |
-| `npm run check:state` | Writes the member never answers expire, writes a restart caught mid-save fail, a bad `ALICE_WRITE_PENDING_S` stops the server, an edited or dropped log entry breaks the chain, entries hash their RFC 8785 form with a random salt so a published head confirms no guess about them, and a signed checkpoint catches a log stripped of its hashes, re-chained after an edit, or truncated, on a throwaway data dir | `all 14 passed` |
+| `npm run check:state` | Writes the member never answers expire, writes a restart caught mid-save fail, a bad `ALICE_WRITE_PENDING_S` stops the server, an edited or dropped log entry breaks the chain, entries hash their RFC 8785 form with a random salt so a published head confirms no guess about them, a signed checkpoint catches a log stripped of its hashes, re-chained after an edit, or truncated, and a receipt catches a log rewritten after it, on a throwaway data dir | `all 15 passed` |
 
 To run it from Claude Code, approve a mission (`npm run mission`), then write the MCP config for this checkout (`mcp.json` is gitignored):
 
@@ -197,6 +197,18 @@ node verify-log.mjs https://parley-bob.puddlecloud.com bob-state.json [checkpoin
 
 It fetches only the named server's metadata and JWKS, and with no checkpoint given, its current checkpoint. Every checkpoint must describe a prefix of the log: its `prefix` is the SHA-256 of the RFC 8785 form of the rows before hashing began (all of them, if none was hashed yet), and its `head` the hash of the entry at `length - 1`. That catches a log stripped of its hashes, re-chained after an edit, cut short, or with an unhashed row edited, swapped or replaced, which the chain alone does not. It exits 1 on any problem. Checked only against the server's current checkpoint, a log shows it is the one the server signs now, not that it was never rewritten: the operator holds the key, so only checkpoints someone kept from earlier prove that. A checkpoint is fetched before the log is copied, since a log may grow after its checkpoint but never shrink.
 
+### Receipts
+
+Each `search_context` answer, and each `update_context` answer for a write the store saved or refused, carries `receipt`: `{log: "disclosures", index, checkpoint}`. `index` is the answer's entry in Alice's disclosure log, and `checkpoint` is a signed checkpoint covering it. A write's entry records its `write_id`, so repeating a change answers from the same write, with a receipt for the same entry. Answers that log nothing carry none: a pending or declined write, or an add of an item the member already has. A server that cannot sign a receipt still answers, without one, and logs why.
+
+The receipt is in the tool result's text, so it stays in the agent's transcript, through `proxy.mjs` or the hosted endpoint alike. That copy is out of the operator's reach. To check a log against a kept receipt, pass a file holding the receipt, or the answer's JSON text, where a checkpoint goes:
+
+```
+node verify-log.mjs https://parley-alice.puddlecloud.com alice-state.json answer.json
+```
+
+A receipt must verify as a checkpoint, and its `index` must fall inside it. A log rewritten or cut short after a receipt was issued fails against it. If the server also signed a checkpoint over that rewritten log, the receipt, that checkpoint and the log are together signed proof of the rewrite. The two checkpoints alone are not: without a consistency proof, the later head could be an honest extension. The agent holding a receipt cannot check it alone: that needs the log. The receipt carries no entry content, since an entry also records the ids that were hidden from the requester.
+
 ## Behind Cloudflare
 
 Each side's ports go out through a Cloudflare Tunnel, and `.env` at the repo root names the public hostnames. Give these tunnels their own config files: changing a tunnel that already serves other hostnames means restarting it.
@@ -263,7 +275,7 @@ The tunnel passes the public hostname through as the `Host` header, and the HTTP
 
 ## Limits
 
-- **Missions.** The person server implements mission creation and approval (§8.1, §8.2) and keeps a log, chained like the disclosure log. Its `proposed`, `person_token`, `person_token_refused` and `supervised` rows carry the same `request`; `person_token` rows carry the issued `person_token_jti`, `supervised` rows the `resource_token_jti` and `presented_token_jti`, and each issued auth token gets an `auth_token` row with its `auth_token_jti`, which is the `token_jti` in Alice's disclosure entries. Both logs have signed checkpoints (see [Log checkpoints](#log-checkpoints)); neither is anchored outside its server yet, so the operator, who holds the checkpoint key, can still sign a rewritten log, and only someone who kept an earlier checkpoint can prove it. It returns no `person_tokens` in the approval response, since minting them needs a request the agent signed, and it offers no clarification chat. Missions last 24 hours.
+- **Missions.** The person server implements mission creation and approval (§8.1, §8.2) and keeps a log, chained like the disclosure log. Its `proposed`, `person_token`, `person_token_refused` and `supervised` rows carry the same `request`; `person_token` rows carry the issued `person_token_jti`, `supervised` rows the `resource_token_jti` and `presented_token_jti`, and each issued auth token gets an `auth_token` row with its `auth_token_jti`, which is the `token_jti` in Alice's disclosure entries. Both logs have signed checkpoints (see [Log checkpoints](#log-checkpoints)); Alice's answers hand the agent a receipt (see [Receipts](#receipts)), but neither log is anchored anywhere public, so the operator, who holds the checkpoint key, can still sign a rewritten log, and only someone who kept an earlier checkpoint or receipt can prove it. It returns no `person_tokens` in the approval response, since minting them needs a request the agent signed, and it offers no clarification chat. Missions last 24 hours.
 - **Members' sign-in.** A member answers in the console with their store passkey, or a script answers with the console token. An agent running on the machine that runs the person server can read `.keys/bob-console-token`, and so answer for its member. A person server on its own host closes that.
 - **The local proxy's identity.** `proxy.mjs` signs as one agent, `aauth:claude@<agent host>`, so the first member to approve its mission owns it. Each hosted connection is an agent of its own, and AAuth agents from other providers bring their own identity.
 - **Hosted clients.** Each hosted agent product decides whether it accepts a custom remote MCP server; `check:gateway` plays a generic MCP client, not any particular product.

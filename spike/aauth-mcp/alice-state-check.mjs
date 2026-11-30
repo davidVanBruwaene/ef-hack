@@ -81,6 +81,23 @@ const cases = {
     link(twice, { ...entry(['b']), salt: list[0].salt })
     check(twice[0].salt !== list[0].salt && twice[0].hash !== list[0].hash, 'a caller chose the salt, or the same entry hashed the same twice')
   },
+  receipt: async () => {
+    const key = await newKey('test-log-1')
+    const jwks = { keys: [key.publicJwk] }
+    const list = []
+    for (const n of [1, 2, 3]) link(list, { at: `t${n}`, tool: 'search_context', disclosed: [`i${n}`] })
+    const receipt = { log: 'disclosures', index: 1, checkpoint: (await checkpointBody(key, ISS, 'disclosures', list)).checkpoint }
+    link(list, { at: 't4', tool: 'search_context', disclosed: ['i4'] })
+    check((await verifyLog(list, [receipt], jwks, ISS, 'disclosures')).ok, 'a receipt fails a log that only grew after it')
+    const rewritten = []
+    for (const e of strip(list)) link(rewritten, e.at === 't2' ? { ...e, disclosed: [] } : e)
+    for (const [what, l, r, k] of [
+      ['a log rewritten after it', rewritten, receipt, jwks],
+      ['an entry past the checkpoint it carries', list, { ...receipt, index: 3 }, jwks],
+      ['another log', list, { ...receipt, log: 'log' }, jwks],
+      ['another key', list, receipt, { keys: [(await newKey('test-log-1')).publicJwk] }],
+    ]) check(!(await verifyLog(l, [r], k, ISS, 'disclosures')).ok, `a receipt checked against ${what} verified`)
+  },
   checkpoint: async () => {
     const key = await newKey('test-log-1')
     const jwks = { keys: [key.publicJwk] }

@@ -1,7 +1,7 @@
 // Checks the hosted MCP endpoint end to end: a throwaway store, world and console server, an MCP client that registers and connects with OAuth, a member who signs in with a soft passkey and approves in the console. Usage: node gateway-check.mjs
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -255,6 +255,10 @@ try {
 
     const quiet = await call({ label: 'Notes', value: 'https://dana.example.org/notes', reason: 'Keep my notes link' })
     check(quiet.status === 'saved' && quiet.item.rule === 'only_me', `an Only me item said ${JSON.stringify(quiet)}`)
+    // A repeated change answers from the same saved write, so its receipt names the same entry.
+    const moved = await call({ id: 'notes', value: 'https://dana.example.org/notes/' })
+    const movedAgain = await call({ id: 'notes', value: 'https://dana.example.org/notes/' })
+    check(moved.status === 'saved' && Number.isInteger(moved.receipt?.index) && movedAgain.write_id === moved.write_id && movedAgain.receipt?.index === moved.receipt.index, `repeating a saved change said ${JSON.stringify(movedAgain)} after ${JSON.stringify(moved)}`)
     const bad = await call({ label: 'Bad', value: 'javascript:alert(1)' })
     check(bad.error === 'value_must_be_a_link', `a non-link said ${JSON.stringify(bad)}`)
 
@@ -267,10 +271,17 @@ try {
     check(seen[0]?.items?.some(i => i.value === 'https://linkedin.com/in/dana'), `Eli sees ${JSON.stringify(seen)}`)
     const again = await call({ label: 'LinkedIn', value: 'https://linkedin.com/in/dana', rule: 'everyone', reason: 'So people I meet can find me' })
     check(again.status === 'saved' && again.item.id === 'linkedin', `repeating the saved add said ${JSON.stringify(again)}`)
+    // A saved write was logged, so its answer carries a receipt for that entry; a repeat the member already has logs nothing.
+    const disclosures = JSON.parse(readFileSync(join(TMP, 'data', 'alice-state.json'), 'utf8')).disclosures
+    check(disclosures[shown.receipt?.index]?.write_id === w.id, `the saved write's receipt ${JSON.stringify(shown.receipt)} does not name its entry`)
+    check(!again.receipt, `repeating an add the member already has carried a receipt: ${JSON.stringify(again)}`)
+    writeFileSync(join(TMP, 'receipt.json'), JSON.stringify(shown))
+    const verified = spawnSync(process.execPath, ['verify-log.mjs', WORLD.AAUTH_RESOURCE, join(TMP, 'data', 'alice-state.json'), join(TMP, 'receipt.json')], { cwd: HERE, env: process.env, encoding: 'utf8' })
+    check(verified.status === 0 && /every checkpoint and receipt/.test(verified.stdout), `verify-log on the receipt exited ${verified.status}: ${verified.stdout}${verified.stderr}`)
     const opened = (await alice('/api/state')).json?.writes?.filter(x => x.status === 'pending') ?? []
     check(!opened.length, `repeating the saved add opened ${JSON.stringify(opened)}`)
     const site = await call({ label: 'Site', value: 'https://dana.example.org', rule: 'everyone' })
-    check(site.status === 'saved' && site.item.id === 'site', `adding an item Dana already has said ${JSON.stringify(site)}`)
+    check(site.status === 'saved' && site.item.id === 'site' && !site.receipt, `adding an item Dana already has said ${JSON.stringify(site)}`)
     const mine = await dana.call('GET', '/me/items')
     check(mine.filter(i => i.label === 'LinkedIn').length === 1 && mine.filter(i => i.label === 'Site').length === 1, `Dana's items are ${JSON.stringify(mine)}`)
 
@@ -278,7 +289,7 @@ try {
     const widen = await call({ id: 'notes', rule: 'ask', reason: 'Let people ask for my notes' })
     const d = await declining
     check(d.w.before?.rule === 'only_me' && d.w.after.rule === 'ask', `the widening showed ${JSON.stringify(d.w)}`)
-    check(widen.status === 'declined' && widen.write_id === d.w.id, `the declined write said ${JSON.stringify(widen)}`)
+    check(widen.status === 'declined' && widen.write_id === d.w.id && !widen.receipt, `the declined write said ${JSON.stringify(widen)}`)
     const notes = (await dana.call('GET', '/me/items')).find(i => i.id === 'notes')
     check(notes?.rule === 'only_me', `after declining, notes is ${JSON.stringify(notes)}`)
     const twice = await alice(`/api/writes/${d.w.id}`, { decision: 'approve' })
@@ -300,6 +311,9 @@ try {
     const s = await stale
     check(s.r.status === 409 && s.r.json?.error === 'item_changed', `approving after Dana changed notes got ${s.r.status} ${JSON.stringify(s.r.json)}`)
     check(widened.error === 'item_changed' && widened.write_id === s.w.id, `the stale write said ${JSON.stringify(widened)}`)
+    // A write the store refused was logged too, so its answer carries a receipt for that entry.
+    const logged = JSON.parse(readFileSync(join(TMP, 'data', 'alice-state.json'), 'utf8')).disclosures
+    check(logged[widened.receipt?.index]?.write_id === s.w.id, `the refused write's receipt ${JSON.stringify(widened.receipt)} does not name its entry`)
     const kept = (await dana.call('GET', '/me/items')).find(i => i.id === 'notes')
     check(kept?.rule === 'ask', `a stale approval overwrote Dana's own change: notes is ${JSON.stringify(kept)}`)
     const theirs = await call({ id: 'site-2', value: 'https://x.example' })
