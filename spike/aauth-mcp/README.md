@@ -232,54 +232,40 @@ For each one it checks the signature, that a receipt's `inclusion` takes the `le
 
 ## Behind Cloudflare
 
-Each side's ports go out through a Cloudflare Tunnel, and `.env` at the repo root names the public hostnames. Give these tunnels their own config files: changing a tunnel that already serves other hostnames means restarting it.
+Each side's ports go out through a named Cloudflare Tunnel, and `.env` at the repo root names the public hostnames. The team's tunnels, `parley-bob` and `parley-alice`, and their DNS records already exist on puddlecloud.com; [two-laptops.md](two-laptops.md) has the hostnames, the credentials and the steps for running them. Give these tunnels their own config files: changing a tunnel that already serves other hostnames means restarting it.
 
-On a machine logged in to the Cloudflare account (`cloudflared tunnel login`), with `<domain>` a zone in that account, create one tunnel per side and route its hostnames:
-
-```bash
-cloudflared tunnel create ef-hack-bob
-cloudflared tunnel route dns ef-hack-bob ps.<domain>
-cloudflared tunnel route dns ef-hack-bob bob-agent.<domain>
-cloudflared tunnel create ef-hack-alice
-cloudflared tunnel route dns ef-hack-alice alice.<domain>
-```
-
-Bob's tunnel serves two hostnames, so it runs from a config file such as `~/.cloudflared/ef-hack-bob.yml`, using the id that `tunnel create` printed:
-
-```yaml
-tunnel: <tunnel-id>
-credentials-file: /Users/<you>/.cloudflared/<tunnel-id>.json
-ingress:
-  - hostname: ps.<domain>
-    service: http://127.0.0.1:4401
-  - hostname: bob-agent.<domain>
-    service: http://127.0.0.1:4403
-  - service: http_status:404
-```
+For a zone of your own, on a machine logged in to the Cloudflare account (`cloudflared tunnel login`), create one tunnel per side and route its hostnames. Pass `--config` on every cloudflared command, because cloudflared falls back to `~/.cloudflared/config.yml` without it:
 
 ```bash
-cloudflared tunnel --config ~/.cloudflared/ef-hack-bob.yml run
+cloudflared tunnel --config /dev/null create parley-bob
+cloudflared tunnel --config /dev/null route dns parley-bob parley-bob.<domain>
+cloudflared tunnel --config /dev/null route dns parley-bob parley-agent.<domain>
+cloudflared tunnel --config /dev/null create parley-alice
+cloudflared tunnel --config /dev/null route dns parley-alice parley-alice.<domain>
+cloudflared tunnel --config /dev/null route dns parley-alice parley-console.<domain>
 ```
 
-Alice's tunnel serves one port:
+Every laptop involved puts the same hostnames in `.env` at the repo root:
 
 ```bash
-cloudflared tunnel run --url http://127.0.0.1:4402 ef-hack-alice
+AAUTH_PS=https://parley-bob.<domain>
+AAUTH_AGENT=https://parley-agent.<domain>
+AAUTH_RESOURCE=https://parley-alice.<domain>
+RP_ID=parley-console.<domain>
+RP_ORIGINS=https://parley-console.<domain>
 ```
 
-A laptop that is not logged in to the account runs a tunnel with its token instead, which `cloudflared tunnel token ef-hack-alice` prints. The token is a secret: hand it over directly, never through git or notes.
+Then `tunnel.mjs` writes each side's config from `.env` and the local ports, using the credentials file that `tunnel create` wrote:
 
 ```bash
-cloudflared tunnel run --url http://127.0.0.1:4402 --token <token>
+node tunnel.mjs config bob --credentials ~/.cloudflared/<bob tunnel id>.json --out ~/.cloudflared/parley-bob.yml
+node tunnel.mjs config alice --credentials ~/.cloudflared/<alice tunnel id>.json --console 4531 --out ~/.cloudflared/parley-alice.yml
+cloudflared tunnel --config ~/.cloudflared/parley-bob.yml run
+cloudflared tunnel --config ~/.cloudflared/parley-alice.yml run
+node tunnel.mjs check
 ```
 
-Every laptop involved needs the same three lines in `.env` at the repo root. On one laptop, run both tunnels there and `npm run world`. The team's hostnames are on puddlecloud.com. The `parley-bob` tunnel runs on Bob's laptop and serves parley-bob and parley-agent. The `parley-alice` tunnel runs on Alice's and serves parley-alice and parley-console.
-
-```bash
-AAUTH_PS=https://parley-bob.puddlecloud.com
-AAUTH_AGENT=https://parley-agent.puddlecloud.com
-AAUTH_RESOURCE=https://parley-alice.puddlecloud.com
-```
+Keep every hostname one level under the zone: Cloudflare's Universal SSL certificate covers only that level. On one laptop, run both tunnels there and `npm run world`.
 
 To try it without a zone, `cloudflared tunnel --url http://127.0.0.1:<port>` prints a random `trycloudflare.com` hostname for one port. Run one per port, then start the servers with those hostnames in `.env`. They change on every run. If `~/.cloudflared/config.yml` exists, also pass `--config` naming an empty file.
 
