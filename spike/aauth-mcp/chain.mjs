@@ -23,18 +23,28 @@ export function link(list, entry) {
   return linked
 }
 
+export const chainStart = () => ({ ok: true, length: 0, prev: '', first: null, v2: false })
+
+// Continues a chain check from state over the entries of list past state.length; a broken state stays broken.
+export function chainFrom(state, list) {
+  if (!state.ok) return state
+  const s = { ...state }
+  for (let i = s.length; i < list.length; i++) {
+    const e = list[i]
+    if (!e.hash && s.first === null) { s.length = i + 1; continue }
+    s.first ??= i
+    // Once an entry is format 2 every later one must be, so a verifier never needs the key-order-dependent legacy formula after it.
+    if (e.prev !== s.prev || e.hash !== hashOf(e) || (s.v2 && e.v !== FORMAT)) return { ...s, ok: false, broken_at: i }
+    s.v2 ||= e.v === FORMAT
+    s.prev = e.hash
+    s.length = i + 1
+  }
+  return s
+}
+
 // Entries written before a list was chained carry no hash and are skipped while they lead the list; first_chained says where hashing began.
 export function checkChain(list) {
-  let prev = ''
-  let first = null
-  let v2 = false
-  for (const [i, e] of list.entries()) {
-    if (!e.hash && first === null) continue
-    first ??= i
-    // Once an entry is format 2 every later one must be, so a verifier never needs the key-order-dependent legacy formula after it.
-    if (e.prev !== prev || e.hash !== hashOf(e) || (v2 && e.v !== FORMAT)) return { ok: false, length: list.length, broken_at: i }
-    v2 ||= e.v === FORMAT
-    prev = e.hash
-  }
-  return { ok: true, length: list.length, first_chained: first, head: first === null ? null : prev }
+  const s = chainFrom(chainStart(), list)
+  if (!s.ok) return { ok: false, length: list.length, broken_at: s.broken_at }
+  return { ok: true, length: list.length, first_chained: s.first, head: s.first === null ? null : s.prev }
 }

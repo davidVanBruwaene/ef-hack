@@ -5,7 +5,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { consoleToken } from './alice-state.mjs'
 import { DEFAULT_MISSION, LOOPBACK, PORTS, PS, RESOURCE } from './config.mjs'
 import { requestMission } from './missions.mjs'
-import { CHECKPOINT_PATH, verifyLog } from './checkpoint.mjs'
+import { CHECKPOINT_PATH, CONSISTENCY_PATH, verifyLog, verifyProofs } from './checkpoint.mjs'
 import { psApi } from './ps-api.mjs'
 import { randomId, sha256 } from './store.mjs'
 
@@ -231,6 +231,13 @@ if (answers) {
   const ok = receipts.length === answers && own.size === receipts.length && r.ok
   console.log(`${ok ? '✓' : '✗'} receipts: ${receipts.length} of ${answers} answers carry one, ${own.size} name an entry of their own under this mission, ${r.ok ? 'and the log matches each' : r.problems.join('; ')}`)
   if (!ok) failed++
+  // The agent's own check, with no log: each receipt's entry is in its tree, and that tree is a prefix of the server's current one.
+  const { checkpoint } = await (await fetch(`${RESOURCE}${CHECKPOINT_PATH}`)).json()
+  const proof = async (first, second) => (await fetch(`${RESOURCE}${CONSISTENCY_PATH}?first=${first}&second=${second}`)).json()
+  const p = await verifyProofs(receipts, checkpoint, proof, jwks, RESOURCE)
+  const proven = receipts.length > 0 && receipts.every(x => Number.isInteger(x.leaf_index) && Array.isArray(x.inclusion)) && p.ok
+  console.log(`${proven ? '✓' : '✗'} proofs: ${receipts.length} receipts checked without the log against a tree of ${p.current?.tree_size ?? '?'} leaves, ${p.ok ? 'each through an inclusion and a consistency proof' : p.problems.join('; ')}`)
+  if (!proven) failed++
 }
 console.log(failed ? `${failed} of ${names.length} failed` : `all ${names.length} passed`)
 process.exitCode = failed ? 1 : 0

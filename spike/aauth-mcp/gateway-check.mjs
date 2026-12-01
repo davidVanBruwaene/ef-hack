@@ -278,6 +278,9 @@ try {
     writeFileSync(join(TMP, 'receipt.json'), JSON.stringify(shown))
     const verified = spawnSync(process.execPath, ['verify-log.mjs', WORLD.AAUTH_RESOURCE, join(TMP, 'data', 'alice-state.json'), join(TMP, 'receipt.json')], { cwd: HERE, env: process.env, encoding: 'utf8' })
     check(verified.status === 0 && /every checkpoint and receipt/.test(verified.stdout), `verify-log on the receipt exited ${verified.status}: ${verified.stdout}${verified.stderr}`)
+    // The CLI's log-free mode, as an agent holding only the answer would run it.
+    const proven = spawnSync(process.execPath, ['verify-log.mjs', WORLD.AAUTH_RESOURCE, '--proofs', join(TMP, 'receipt.json')], { cwd: HERE, env: process.env, encoding: 'utf8' })
+    check(proven.status === 0 && /prefix of the server's current tree, and each receipt's leaf is in its checkpoint's tree/.test(proven.stdout), `verify-log --proofs on the receipt exited ${proven.status}: ${proven.stdout}${proven.stderr}`)
     const opened = (await alice('/api/state')).json?.writes?.filter(x => x.status === 'pending') ?? []
     check(!opened.length, `repeating the saved add opened ${JSON.stringify(opened)}`)
     const site = await call({ label: 'Site', value: 'https://dana.example.org', rule: 'everyone' })
