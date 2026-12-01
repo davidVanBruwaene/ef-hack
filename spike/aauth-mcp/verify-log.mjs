@@ -63,10 +63,10 @@ try {
     const now = await getJson(`${iss}${CHECKPOINT_PATH}`)
     const proof = (first, second) => getJson(`${iss}${CONSISTENCY_PATH}?first=${first}&second=${second}`)
     const result = await verifyProofs(checkpoints, now.checkpoint, proof, jwks, iss)
-    console.log(`${iss} ${result.log ?? ''}: ${counted}, against the server's current tree${result.current ? ` of ${result.current.tree_size} leaves (${result.current.length} entries)` : ''}`)
+    console.log(`${iss}${result.log ? ` ${result.log}` : ''}: ${counted}, against the server's current tree${result.current ? ` of ${result.current.tree_size} leaves (${result.current.length} entries)` : ''}`)
     for (const p of result.problems) console.log(`✗ ${p}`)
     if (!result.ok) fail(`${result.problems.length} problem${result.problems.length === 1 ? '' : 's'}`)
-    console.log(`✓ every checkpoint${receipts ? ' and receipt' : ''} is a prefix of the server's current tree${receipts ? ', and each receipt\'s entry is in its tree' : ''}`)
+    console.log(`✓ every checkpoint${receipts ? ' and receipt' : ''} is a prefix of the server's current tree${receipts ? ', and each receipt\'s leaf is in its checkpoint\'s tree' : ''}`)
     process.exit(0)
   }
 

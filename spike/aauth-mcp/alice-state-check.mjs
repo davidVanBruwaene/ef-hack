@@ -45,6 +45,7 @@ const cases = {
       'ddb89be403809e325750d3d263cd78929c2942b7942a34b77e122c9594a74c8c', '5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328']
     roots.forEach((r, i) => check(Buffer.from(rootOf(leaves, i + 1), 'base64url').toString('hex') === r, `the root of the first ${i + 1} test leaves is wrong`))
     check(Buffer.from(rootOf([]), 'base64url').toString('hex') === 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'the empty tree\'s root is not SHA-256 of nothing')
+    check(!verifyConsistency(0, 3, flip(rootOf([])), rootOf(leaves, 3), []), 'an empty tree with a wrong root is consistent with a later one')
   },
   merkle_proofs: () => {
     const N = 33
@@ -97,6 +98,43 @@ const cases = {
     for (const q of ['first=2&second=1', 'first=1&second=5', 'first=-1&second=2', 'first=a&second=2']) check(proofAnswer(new URL(`${ISS}${CONSISTENCY_PATH}?${q}`), list).status === 400, `consistency ?${q} was answered`)
     for (const q of ['leaf_index=4&tree_size=4', 'leaf_index=0&tree_size=5', 'leaf_index=0']) check(proofAnswer(new URL(`${ISS}${INCLUSION_PATH}?${q}`), list).status === 400, `inclusion ?${q} was answered`)
   },
+  merkle_cache: async () => {
+    // A server's cached view, grown entry by entry and across a moved sealed boundary, answers as one built from scratch.
+    const key = await newKey('test-log-1')
+    const list = [{ at: 't0', event: 'unhashed' }]
+    const fresh = l => ({ root: rootOf(treeOf(l)), size: treeOf(l).leaves.length })
+    for (let n = 1; n <= 40; n++) {
+      if (n === 20) {
+        list.push({ at: 'bad', tool: 'x', prev: 'nope', hash: 'nope' })
+        check(await checkpointBody(key, ISS, 'disclosures', list) === null, 'a server signed a log whose chain broke')
+        list.pop()
+      }
+      if (n === 40) {
+        // A chained entry without a salt moves the sealed boundary past it, so the tree is built again over a single leaf.
+        const body = { at: 't40', tool: 'x', v: FORMAT, prev: list.at(-1).hash }
+        list.push({ ...body, hash: sha256(canonical(body)) })
+      } else link(list, { at: `t${n}`, tool: 'x', n })
+      const body = await checkpointBody(key, ISS, 'disclosures', list)
+      const f = fresh(list)
+      check(body.root === f.root && body.tree_size === f.size, `after ${n} entries the cached tree says ${body.tree_size}/${body.root}, a fresh one ${f.size}/${f.root}`)
+      const m = Math.max(1, Math.floor(f.size / 2))
+      const p = proofAnswer(new URL(`${ISS}${CONSISTENCY_PATH}?first=${m}&second=${f.size}`), list).body
+      check(verifyConsistency(m, f.size, rootOf(treeOf(list), m), f.root, p.consistency), `the cached consistency proof ${m} → ${f.size} does not verify`)
+    }
+    // The same length with a different newest entry is a rewrite the cache must not answer from.
+    const before = await checkpointBody(key, ISS, 'disclosures', list)
+    list.pop()
+    link(list, { at: 'rewritten', tool: 'x' })
+    const after = await checkpointBody(key, ISS, 'disclosures', list)
+    check(after.head === list.at(-1).hash && after.root === rootOf(treeOf(list)) && after.root !== before.root, 'the cache answered for a log whose newest entry was replaced')
+    const big = []
+    for (let i = 0; i < 20000; i++) link(big, { at: `t${i}`, tool: 'x' })
+    await checkpointBody(key, ISS, 'disclosures', big)
+    const t0 = performance.now()
+    for (let i = 0; i < 50; i++) proofAnswer(new URL(`${ISS}${INCLUSION_PATH}?leaf_index=${i * 97}&tree_size=${19000 + i}`), big)
+    const each = (performance.now() - t0) / 50
+    check(each < 5, `a proof on a 20,000-entry log takes ${each.toFixed(1)} ms once the view is built`)
+  },
   merkle_receipt: async () => {
     const key = await newKey('test-log-1')
     const jwks = { keys: [key.publicJwk] }
@@ -135,6 +173,11 @@ const cases = {
     const old = await new SignJWT({ ...older, checkpoint: undefined }).setProtectedHeader({ alg: SIGNING_ALG, kid: key.kid, typ: 'log-checkpoint+jwt' }).setIssuer(ISS).setIssuedAt().sign(key.privateKey)
     check((await verifyLog(list, [old], jwks, ISS, 'disclosures')).ok, 'a checkpoint without tree claims fails the log')
     check((await verifyProofs([old], now.checkpoint, proofs(list), jwks, ISS)).problems.some(p => /predates the Merkle tree/.test(p)), 'a checkpoint without tree claims passed without the log')
+    // Garbage from a server or in a receipt is a problem to report, not a crash that skips the rest.
+    const junk = await verifyProofs([{ ...receipt, leaf: undefined }, signed.checkpoint], now.checkpoint, async () => ({ consistency: [5, null] }), jwks, ISS)
+    check(!junk.ok && junk.problems.length === 3, `malformed proofs gave ${JSON.stringify(junk.problems)}`)
+    const emptyWrong = await new SignJWT({ log: 'disclosures', length: 0, first_chained: null, head: null, prefix: sha256(canonical([])), sealed: 0, tree_size: 0, root: flip(rootOf([])) }).setProtectedHeader({ alg: SIGNING_ALG, kid: key.kid, typ: 'log-checkpoint+jwt' }).setIssuer(ISS).setIssuedAt().sign(key.privateKey)
+    check(!(await verifyProofs([emptyWrong], now.checkpoint, proofs(list), jwks, ISS)).ok, 'an empty tree signed with a wrong root passed')
   },
   chain: s => {
     for (const n of [1, 2, 3]) s.disclose({ owner: 'dana', requester: 'r_x', tool: 'search_context', disclosed: [`i${n}`], request: { content_digest: `sha-256=:${n}:`, token_jti: `j${n}` } })

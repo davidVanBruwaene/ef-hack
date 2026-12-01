@@ -1,9 +1,9 @@
 // Signed checkpoints of a chained log: where it stood, signed by its server, so whoever keeps one can prove a later rewrite or truncation.
 import { SIGNING_ALG } from '@aauth/protocol'
 import { SignJWT, createLocalJWKSet, decodeJwt, jwtVerify } from 'jose'
-import { canonical, checkChain } from './chain.mjs'
+import { canonical, chainFrom, chainStart, checkChain } from './chain.mjs'
 import { sha256 } from './store.mjs'
-import { consistencyProof, inclusionProof, leafIndexOf, leafOf, rootOf, treeOf, verifyConsistency, verifyInclusion } from './merkle.mjs'
+import { EMPTY_ROOT, consistencyProof, growTree, inclusionProof, leafAt, leafIndexOf, rootOf, treeOf, verifyConsistency, verifyInclusion } from './merkle.mjs'
 
 export const CHECKPOINT_TYP = 'log-checkpoint+jwt'
 export const CHECKPOINT_PATH = '/log/checkpoint'
@@ -13,14 +13,31 @@ export const INCLUSION_PATH = '/log/proof/inclusion'
 // The rows before hashing began carry no hash of their own, so a checkpoint commits to them as a whole.
 const prefixOf = (list, n) => sha256(canonical(list.slice(0, n)))
 
+const views = new WeakMap()
+// A server's own log, checked and hashed once per entry as it grows. Servers only append, so a view extends while its last entry is the same object; anything else starts over.
+function viewOf(list) {
+  let v = views.get(list)
+  if (!v || v.chain.length > list.length || (v.chain.length && list[v.chain.length - 1] !== v.last)) v = { chain: chainStart(), tree: treeOf([]) }
+  views.set(list, v)
+  if (v.chain.length < list.length) {
+    // Only a verified chain is kept, so a log whose bad entry is later removed verifies again.
+    const chain = chainFrom(v.chain, list)
+    if (!chain.ok) return null
+    Object.assign(v, { chain, tree: growTree(v.tree, list), last: list[chain.length - 1] })
+  }
+  // A prefix of a fixed length never changes, so it is computed once.
+  const prefixAt = v.chain.first ?? list.length
+  if (v.prefixAt !== prefixAt) Object.assign(v, { prefixAt, prefix: prefixOf(list, prefixAt) })
+  return { length: list.length, first_chained: v.chain.first, head: v.chain.first === null ? null : v.chain.prev, prefix: v.prefix, tree: v.tree }
+}
+
 // The JSON body a server answers GET /log/checkpoint with, or null when its own log does not verify.
 export async function checkpointBody(key, iss, log, list) {
-  const chain = checkChain(list)
-  if (!chain.ok) return null
-  const { sealed, leaves } = treeOf(list)
+  const v = viewOf(list)
+  if (!v) return null
   const claims = {
-    log, length: chain.length, first_chained: chain.first_chained, head: chain.head, prefix: prefixOf(list, chain.first_chained ?? chain.length),
-    sealed, tree_size: leaves.length, root: rootOf(leaves),
+    log, length: v.length, first_chained: v.first_chained, head: v.head, prefix: v.prefix,
+    sealed: v.tree.sealed, tree_size: v.tree.leaves.length, root: rootOf(v.tree),
   }
   const checkpoint = await new SignJWT(claims).setProtectedHeader({ alg: SIGNING_ALG, kid: key.kid, typ: CHECKPOINT_TYP }).setIssuer(iss).setIssuedAt().sign(key.privateKey)
   return { checkpoint, ...claims }
@@ -37,7 +54,7 @@ export async function readCheckpoint(jws, jwks, iss, log) {
   if (!shaped) throw new Error('checkpoint claims are malformed')
   // Checkpoints signed before the tree existed carry none of its claims.
   const tree = ['sealed', 'tree_size', 'root'].filter(k => k in c)
-  if (tree.length && !(tree.length === 3 && count(c.sealed) && c.sealed <= c.length && c.tree_size === (c.sealed ? 1 : 0) + c.length - c.sealed && typeof c.root === 'string')) {
+  if (tree.length && !(tree.length === 3 && count(c.sealed) && c.sealed <= c.length && c.tree_size === (c.sealed ? 1 : 0) + c.length - c.sealed && typeof c.root === 'string' && (c.tree_size > 0 || c.root === EMPTY_ROOT))) {
     throw new Error('checkpoint tree claims are malformed')
   }
   return c
@@ -57,12 +74,12 @@ export async function verifyLog(list, checkpoints, jwks, iss, log) {
     if (prefixOf(list, c.first_chained ?? c.length) !== c.prefix) problems.push(`the entries before ${c.first_chained === null ? `entry ${c.length}` : `hashing began at entry ${c.first_chained}`} are not the ones signed at ${when}`)
     if (c.head !== null && list[c.length - 1].hash !== c.head) problems.push(`entry ${c.length - 1} is not the one signed at ${when}`)
     if (!('root' in c)) continue
-    const { sealed, leaves } = treeOf(list.slice(0, c.length))
-    if (sealed !== c.sealed || leaves.length !== c.tree_size || rootOf(leaves) !== c.root) problems.push(`the log's Merkle tree over its first ${c.length} entries is not the one signed at ${when}`)
+    const tree = treeOf(list.slice(0, c.length))
+    if (tree.sealed !== c.sealed || tree.leaves.length !== c.tree_size || rootOf(tree) !== c.root) problems.push(`the log's Merkle tree over its first ${c.length} entries is not the one signed at ${when}`)
     if (receipt && 'leaf_index' in receipt) {
       const problem = receiptProblem(receipt, c)
       if (problem) problems.push(problem)
-      else if (leafOf(leaves)(receipt.leaf_index) !== receipt.leaf) problems.push(`entry ${receipt.index} is not the one the receipt signed at ${when} names`)
+      else if (leafAt(tree, receipt.leaf_index) !== receipt.leaf) problems.push(`entry ${receipt.index} is not the one the receipt signed at ${when} names`)
     }
   }
   return { ok: !problems.length, chain, problems }
@@ -80,8 +97,10 @@ const integer = v => (/^\d{1,9}$/.test(v ?? '') ? Number(v) : null)
 
 // GET /log/proof/consistency?first=&second= and GET /log/proof/inclusion?leaf_index=&tree_size=, over the server's current log; {status, body}.
 export function proofAnswer(url, list) {
-  if (!checkChain(list).ok) return { status: 500, body: { error: 'log_broken' } }
-  const { leaves } = treeOf(list)
+  const v = viewOf(list)
+  if (!v) return { status: 500, body: { error: 'log_broken' } }
+  const { tree } = v
+  const leaves = tree.leaves
   const q = url.searchParams
   const bad = detail => ({ status: 400, body: { error: 'invalid_request', error_description: detail } })
   if (url.pathname === CONSISTENCY_PATH) {
@@ -89,21 +108,22 @@ export function proofAnswer(url, list) {
     const second = integer(q.get('second'))
     if (first === null || second === null || first > second) return bad('first and second must be tree sizes with first <= second')
     if (second > leaves.length) return bad(`the tree has ${leaves.length} leaves`)
-    return { status: 200, body: { first, second, first_root: rootOf(leaves, first), second_root: rootOf(leaves, second), consistency: consistencyProof(leaves, first, second) } }
+    return { status: 200, body: { first, second, first_root: rootOf(tree, first), second_root: rootOf(tree, second), consistency: consistencyProof(tree, first, second) } }
   }
   const index = integer(q.get('leaf_index'))
   const size = integer(q.get('tree_size'))
   if (index === null || size === null || index >= size) return bad('leaf_index and tree_size must be integers with leaf_index < tree_size')
   if (size > leaves.length) return bad(`the tree has ${leaves.length} leaves`)
-  return { status: 200, body: { leaf_index: index, tree_size: size, leaf: leafOf(leaves)(index), root: rootOf(leaves, size), inclusion: inclusionProof(leaves, index, size) } }
+  return { status: 200, body: { leaf_index: index, tree_size: size, leaf: leafAt(tree, index), root: rootOf(tree, size), inclusion: inclusionProof(tree, index, size) } }
 }
 
 // A receipt's tree fields for entry index under the checkpoint claims c, or {} when the entry was folded into the sealed leaf.
 export function receiptTree(list, index, c) {
   const leafIndex = leafIndexOf(c.sealed, index)
   if (leafIndex === null) return {}
-  const { leaves } = treeOf(list.slice(0, c.length))
-  return { leaf_index: leafIndex, leaf: leafOf(leaves)(leafIndex), inclusion: inclusionProof(leaves, leafIndex, c.tree_size) }
+  const v = viewOf(list)
+  if (!v || v.tree.sealed !== c.sealed || v.tree.leaves.length < c.tree_size) return {}
+  return { leaf_index: leafIndex, leaf: leafAt(v.tree, leafIndex), inclusion: inclusionProof(v.tree, leafIndex, c.tree_size) }
 }
 
 // Checks kept checkpoints and receipts without the log: each receipt's leaf is in its tree, and each tree is a prefix of the server's current one.
