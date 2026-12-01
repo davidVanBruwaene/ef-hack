@@ -1,13 +1,13 @@
-// Checks a log a server's operator handed over against that server's signed checkpoints and receipts. Usage: node verify-log.mjs <server> <state.json> [checkpoint|receipt ...]
+// Checks a log a server's operator handed over against that server's signed checkpoints and receipts, or with --proofs, the checkpoints and receipts alone against the server's Merkle proofs. Usage: node verify-log.mjs <server> <state.json|--proofs> [checkpoint|receipt ...]
 import { readFileSync, existsSync } from 'node:fs'
-import { CHECKPOINT_PATH, verifyLog } from './checkpoint.mjs'
+import { CHECKPOINT_PATH, CONSISTENCY_PATH, verifyLog, verifyProofs } from './checkpoint.mjs'
 import { routeTestHostsToLoopback } from './loopback.mjs'
 
 routeTestHostsToLoopback()
 const [server, file, ...given] = process.argv.slice(2)
 const fail = (why, code = 1) => { console.log(`✗ ${why}`); process.exit(code) }
 if (!server || !file) {
-  console.log('usage: node verify-log.mjs <server> <state.json> [checkpoint|receipt ...]\n  server: the issuer, e.g. https://parley-alice.puddlecloud.com\n  state.json: alice-state.json (disclosures) or bob-state.json (log)\n  checkpoint: a checkpoint JWS kept earlier, or a file holding one; with none, only the server\'s current one is checked\n  receipt: a file holding a tool answer\'s receipt, or the whole answer')
+  console.log('usage: node verify-log.mjs <server> <state.json|--proofs> [checkpoint|receipt ...]\n  server: the issuer, e.g. https://parley-alice.puddlecloud.com\n  state.json: alice-state.json (disclosures) or bob-state.json (log)\n  --proofs: no log; each checkpoint and receipt is checked against the server\'s current checkpoint through its Merkle consistency proofs\n  checkpoint: a checkpoint JWS kept earlier, or a file holding one; with none, only the server\'s current one is checked\n  receipt: a file holding a tool answer\'s receipt, or the whole answer')
   process.exit(2)
 }
 
@@ -23,10 +23,15 @@ const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(iss.hostname)
 if (iss.protocol !== 'https:' && !(iss.protocol === 'http:' && loopback)) fail(`${server} must use https`, 2)
 iss = iss.origin
 
+const proofsOnly = file === '--proofs'
+if (proofsOnly && !given.length) fail('--proofs needs at least one checkpoint or receipt', 2)
 let saved
-try { saved = JSON.parse(readFileSync(file, 'utf8')) } catch (err) { fail(`cannot read ${file}: ${err.message}`, 2) }
-const log = Array.isArray(saved.disclosures) ? 'disclosures' : Array.isArray(saved.log) ? 'log' : null
-if (!log) fail(`${file} holds neither disclosures nor log`, 2)
+let log
+if (!proofsOnly) {
+  try { saved = JSON.parse(readFileSync(file, 'utf8')) } catch (err) { fail(`cannot read ${file}: ${err.message}`, 2) }
+  log = Array.isArray(saved.disclosures) ? 'disclosures' : Array.isArray(saved.log) ? 'log' : null
+  if (!log) fail(`${file} holds neither disclosures nor log`, 2)
+}
 
 try {
   // Only URLs under the issuer the caller named are fetched.
@@ -52,10 +57,22 @@ try {
       return 'index' in r || typeof r.checkpoint !== 'string' ? r : r.checkpoint
     })
   const receipts = checkpoints.filter(c => typeof c !== 'string').length
+  const counted = `${checkpoints.length - receipts} checkpoint${checkpoints.length - receipts === 1 ? '' : 's'}${receipts ? `, ${receipts} receipt${receipts === 1 ? '' : 's'}` : ''}`
+
+  if (proofsOnly) {
+    const now = await getJson(`${iss}${CHECKPOINT_PATH}`)
+    const proof = (first, second) => getJson(`${iss}${CONSISTENCY_PATH}?first=${first}&second=${second}`)
+    const result = await verifyProofs(checkpoints, now.checkpoint, proof, jwks, iss)
+    console.log(`${iss} ${result.log ?? ''}: ${counted}, against the server's current tree${result.current ? ` of ${result.current.tree_size} leaves (${result.current.length} entries)` : ''}`)
+    for (const p of result.problems) console.log(`✗ ${p}`)
+    if (!result.ok) fail(`${result.problems.length} problem${result.problems.length === 1 ? '' : 's'}`)
+    console.log(`✓ every checkpoint${receipts ? ' and receipt' : ''} is a prefix of the server's current tree${receipts ? ', and each receipt\'s entry is in its tree' : ''}`)
+    process.exit(0)
+  }
 
   const result = await verifyLog(saved[log], checkpoints, jwks, iss, log)
   const { chain } = result
-  console.log(`${iss} ${log}: ${saved[log].length} entries, hashed from entry ${chain.first_chained ?? '(none)'}, ${checkpoints.length - receipts} checkpoint${checkpoints.length - receipts === 1 ? '' : 's'}${receipts ? `, ${receipts} receipt${receipts === 1 ? '' : 's'}` : ''}`)
+  console.log(`${iss} ${log}: ${saved[log].length} entries, hashed from entry ${chain.first_chained ?? '(none)'}, ${counted}`)
   for (const p of result.problems) console.log(`✗ ${p}`)
   if (!result.ok) fail(`${result.problems.length} problem${result.problems.length === 1 ? '' : 's'}`)
   console.log(`✓ the log matches every checkpoint${receipts ? ' and receipt' : ''}`)

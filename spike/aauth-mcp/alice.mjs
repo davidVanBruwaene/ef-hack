@@ -8,7 +8,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { RULES, consoleToken, openState, requesterId, slug, tokenMatches } from './alice-state.mjs'
 import { PORTS, PS, RESOURCE } from './config.mjs'
 import { isMain, json, listen, logger, readBody, short } from './http.mjs'
-import { CHECKPOINT_PATH, checkpointBody } from './checkpoint.mjs'
+import { CHECKPOINT_PATH, CONSISTENCY_PATH, INCLUSION_PATH, checkpointBody, proofAnswer, receiptTree } from './checkpoint.mjs'
 import { logKey, resourceKey } from './keys.mjs'
 import { routeTestHostsToLoopback } from './loopback.mjs'
 import { openPeople } from './people.mjs'
@@ -157,7 +157,7 @@ async function receiptFor(index) {
   if (index < 0) return {}
   const body = await checkpointBody(checkpointKey, RESOURCE, 'disclosures', state.disclosureLog()).catch(err => { log(`✗ no receipt for entry ${index}: ${err.message}`); return null })
   if (!body) log(`✗ no receipt for entry ${index}: the disclosure log does not verify`)
-  return body ? { receipt: { log: 'disclosures', index, checkpoint: body.checkpoint } } : {}
+  return body ? { receipt: { log: 'disclosures', index, ...receiptTree(state.disclosureLog(), index, body), checkpoint: body.checkpoint } } : {}
 }
 
 // search_context for one owner's items: alice.json's, or a member's from the store.
@@ -504,6 +504,10 @@ export async function startAlice() {
     if (url.pathname === CHECKPOINT_PATH && req.method === 'GET') {
       const body = await checkpointBody(checkpointKey, RESOURCE, 'disclosures', state.disclosureLog())
       return body ? json(res, 200, body, { 'cache-control': 'no-store' }) : json(res, 500, { error: 'log_broken' })
+    }
+    if ((url.pathname === CONSISTENCY_PATH || url.pathname === INCLUSION_PATH) && req.method === 'GET') {
+      const { status, body } = proofAnswer(url, state.disclosureLog())
+      return json(res, status, body, { 'cache-control': 'no-store' })
     }
     if (url.pathname.startsWith('/api/')) return consoleApi(req, res, url, token)
     if (url.pathname !== '/mcp') return json(res, 404, { error: 'not_found' })

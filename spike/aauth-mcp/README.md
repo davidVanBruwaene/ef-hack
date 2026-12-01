@@ -55,7 +55,7 @@ The checks need no mission of their own. Each run proposes one and approves it a
 
 | Command | Case | Expected result |
 |---|---|---|
-| `npm run check` | All thirteen cases below, in order, under one fresh mission, then checks that each disclosure under it carries the signed request and an auth token `jti` the person server logged issuing, that each server's whole log matches the checkpoint it signs, and that every answer carried a receipt for its own entry | `✓ binding`, two `✓ checkpoint` lines, `✓ receipts` and `all 13 passed` |
+| `npm run check` | All thirteen cases below, in order, under one fresh mission, then checks that each disclosure under it carries the signed request and an auth token `jti` the person server logged issuing, that each server's whole log matches the checkpoint it signs, that every answer carried a receipt for its own entry, and that each receipt checks out without the log through the server's Merkle proofs | `✓ binding`, two `✓ checkpoint` lines, `✓ receipts`, `✓ proofs` and `all 13 passed` |
 | `node client-check.mjs everyone` | Two Everyone items | Both come back |
 | `node client-check.mjs ask` | An Ask-me item | The call waits; the script answers as Alice (approve) through `/api`; the item comes back |
 | `node client-check.mjs deny` | An Ask-me item | Same, but Alice denies; the item is `declined` |
@@ -72,7 +72,7 @@ The checks need no mission of their own. Each run proposes one and approves it a
 | `npm run check:gateway` | The hosted MCP endpoint with its own store, world and console server (see [The hosted MCP endpoint](#the-hosted-mcp-endpoint)) | `all 14 passed` |
 | `npm run check:network` | The people network, with its own store and world (see [The people network](#the-people-network)), ending with `verify-log.mjs` on its data files | `all 14 passed` |
 | `npm run check:missions` | -11 conformance for missions, signatures and the supervisor, against a running world | `all 26 passed, 3 skipped` (the skipped ones need Jev, or a mission that ends early) |
-| `npm run check:state` | Writes the member never answers expire, writes a restart caught mid-save fail, a bad `ALICE_WRITE_PENDING_S` stops the server, an edited or dropped log entry breaks the chain, entries hash their RFC 8785 form with a random salt so a published head confirms no guess about them, a signed checkpoint catches a log stripped of its hashes, re-chained after an edit, or truncated, and a receipt catches a log rewritten after it, on a throwaway data dir | `all 15 passed` |
+| `npm run check:state` | Writes the member never answers expire, writes a restart caught mid-save fail, a bad `ALICE_WRITE_PENDING_S` stops the server, an edited or dropped log entry breaks the chain, entries hash their RFC 8785 form with a random salt so a published head confirms no guess about them, a signed checkpoint catches a log stripped of its hashes, re-chained after an edit, or truncated, a receipt catches a log rewritten after it, the Merkle tree matches the RFC 6962 test vectors, every inclusion and consistency proof up to 33 leaves verifies and every tampered one fails, unsalted entries are sealed into one leaf no proof exposes, and a receipt checked without the log catches a rewrite, a cut, a fork and a forged proof, on a throwaway data dir | `all 19 passed` |
 
 To run it from Claude Code, approve a mission (`npm run mission`), then write the MCP config for this checkout (`mcp.json` is gitignored):
 
@@ -186,7 +186,7 @@ claude mcp add --transport http parley https://<RP_ID>/mcp
 
 Each entry linked into Alice's disclosure log or the person server's log carries `v: 2` and `hash = sha256(JCS(entry without hash))`, where JCS is RFC 8785 and the entry includes `prev`, the previous entry's hash. A verifier in any language with an RFC 8785 library recomputes it. Each entry also carries `salt`, 16 random bytes in base64url. A requester knows nearly every field of its own disclosure entry, so without the salt the head of a public checkpoint would let it test guesses, such as which of the ids it named are Only-me items rather than unknown ones. Once an entry is format 2, every later one must be. Entries written before format 2 keep `sha256(prev + JSON.stringify(entry without hash))` and still verify, and unhashed rows may lead a log.
 
-`GET /log/checkpoint` on either server answers `{checkpoint, log, length, first_chained, head, prefix}`. `checkpoint` is a JWT (`typ` `log-checkpoint+jwt`) carrying the same claims plus `iss` and `iat`, signed with a key of its own (`alice-log-1`, `ps-log-1`) published in the server's JWKS next to its token key. It is public: it reveals how many entries a log holds, and nothing in them. A server whose own log does not verify answers `500 log_broken`.
+`GET /log/checkpoint` on either server answers `{checkpoint, log, length, first_chained, head, prefix, sealed, tree_size, root}`; the last three are the Merkle tree's (see [Merkle proofs](#merkle-proofs)), and checkpoints signed before it carry none of them. `checkpoint` is a JWT (`typ` `log-checkpoint+jwt`) carrying the same claims plus `iss` and `iat`, signed with a key of its own (`alice-log-1`, `ps-log-1`) published in the server's JWKS next to its token key. It is public: it reveals how many entries a log holds, and nothing in them. A server whose own log does not verify answers `500 log_broken`.
 
 To check a log its operator hands over, against checkpoints kept earlier:
 
@@ -207,7 +207,28 @@ The receipt is in the tool result's text, so it stays in the agent's transcript,
 node verify-log.mjs https://parley-alice.puddlecloud.com alice-state.json answer.json
 ```
 
-A receipt must verify as a checkpoint, and its `index` must fall inside it. A log rewritten or cut short after a receipt was issued fails against it. If the server also signed a checkpoint over that rewritten log, the receipt, that checkpoint and the log are together signed proof of the rewrite. The two checkpoints alone are not: without a consistency proof, the later head could be an honest extension. The agent holding a receipt cannot check it alone: that needs the log. The receipt carries no entry content, since an entry also records the ids that were hidden from the requester.
+A receipt must verify as a checkpoint, and its `index` must fall inside it. A log rewritten or cut short after a receipt was issued fails against it. If the server also signed a checkpoint over that rewritten log, the receipt, that checkpoint and the log are together signed proof of the rewrite. Receipts issued since the Merkle tree also carry `leaf_index`, `leaf` and `inclusion`, so the agent can check one without the log (see [Merkle proofs](#merkle-proofs)). The receipt carries no entry content, since an entry also records the ids that were hidden from the requester; `leaf` is a hash of the entry's salted hash, which confirms no guess about it.
+
+### Merkle proofs
+
+Each checkpoint also signs the root of an RFC 9162 Merkle tree over the log (§2.1: SHA-256, leaf hashes `SHA-256(0x00 || input)`, node hashes `SHA-256(0x01 || left || right)`). Each salted entry is one leaf, whose input is the RFC 8785 form of `{"entry": <its hash>}`. Entries without a salt (unhashed rows and entries hashed before salting) are guessable from their hashes, so they are folded into one leading leaf, the RFC 8785 form of `{"sealed": [those entries]}`, and no proof ever exposes one of their hashes on its own. `sealed` in a checkpoint counts them; `tree_size` is the number of leaves, `1 + length - sealed` when `sealed` is above zero and `length` otherwise; `root` is the tree's root, base64url.
+
+Both servers answer two public proof requests over their current log:
+
+| Request | Answer |
+|---|---|
+| `GET /log/proof/consistency?first=<m>&second=<n>` | `{first, second, first_root, second_root, consistency}`: the RFC 9162 consistency proof that the first `m` leaves are a prefix of the first `n` |
+| `GET /log/proof/inclusion?leaf_index=<i>&tree_size=<n>` | `{leaf_index, tree_size, leaf, root, inclusion}`: the audit path of leaf `i` in the first `n` leaves |
+
+A verifier recomputes roots from the proofs and the roots it holds signed; it never trusts `first_root`, `second_root` or `root` in an answer.
+
+To check kept checkpoints and receipts without the log:
+
+```
+node verify-log.mjs https://parley-alice.puddlecloud.com --proofs answer.json [checkpoint ...]
+```
+
+For each one it checks the signature, that a receipt's `inclusion` takes its `leaf` at `leaf_index` to the root its checkpoint signed, and, with the server's consistency proof, that the tree it signed is a prefix of the server's current one. Two checkpoints that sign different roots for one tree size are, on their own, signed proof that the log was rewritten. A current tree smaller than a kept one shows the log was cut short. No valid consistency proof exists from a kept tree to a current one that rewrote it, unless SHA-256 collides, so a proof that fails to verify means the log was rewritten or the server's proof code is wrong; the two checkpoints are signed, but that failure is shown only by asking the server, and a server that does not answer shows nothing. What this does not show: what an entry says, since the agent never sees it; or that every caller is shown the same current checkpoint, since one operator signs them all and no witness compares them. Checkpoints signed before the tree existed still check against the log, but not with `--proofs`.
 
 ## Behind Cloudflare
 

@@ -1,4 +1,4 @@
-// Checks how alice-state.mjs ages out writes its member never answered, and its disclosure chain, on a throwaway data dir. Usage: node alice-state-check.mjs
+// Checks how alice-state.mjs ages out writes its member never answered, its disclosure chain, checkpoints, receipts and Merkle proofs, on a throwaway data dir. Usage: node alice-state-check.mjs
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,7 +10,8 @@ const TMP = mkdtempSync(join(tmpdir(), 'alice-state-check-'))
 process.env.AAUTH_DATA_DIR = TMP
 const { WRITE_PENDING_MS, openState } = await import('./alice-state.mjs')
 const { FORMAT, canonical, checkChain, link } = await import('./chain.mjs')
-const { checkpointBody, verifyLog } = await import('./checkpoint.mjs')
+const { CONSISTENCY_PATH, INCLUSION_PATH, checkpointBody, proofAnswer, receiptTree, verifyLog, verifyProofs } = await import('./checkpoint.mjs')
+const { consistencyProof, inclusionProof, leafHash, rootOf, treeOf, verifyConsistency, verifyInclusion } = await import('./merkle.mjs')
 const { newKey } = await import('./keys.mjs')
 const { SignJWT } = await import('jose')
 const { SIGNING_ALG } = await import('@aauth/protocol')
@@ -25,8 +26,116 @@ const JCS_IN = String.raw`{"numbers":[333333333.33333329,1E30,4.50,2e-3,0.000000
 const JCS_OUT = String.raw`{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`
 const change = n => ({ owner: 'dana', requester: 'r_x', agent: 'aauth:a@x', mission_s256: 'm', item_id: null, before: null, after: { label: `L${n}`, value: `https://x.example/${n}`, rule: 'everyone' }, reason: '', asked: true })
 
+// The server's proof endpoints, called in process: a stand-in for fetching them.
+const proofs = list => async (first, second) => {
+  const r = proofAnswer(new URL(`${ISS}${CONSISTENCY_PATH}?first=${first}&second=${second}`), list)
+  if (r.status !== 200) throw new Error(r.body.error_description ?? r.body.error)
+  return r.body
+}
+const flip = s => { const b = Buffer.from(s, 'base64url'); b[0] ^= 1; return b.toString('base64url') }
+
 let failed = 0
 const cases = {
+  merkle_vectors: () => {
+    // RFC 6962 / certificate-transparency test leaves and the roots of their first n.
+    const leaves = ['', '00', '10', '2021', '3031', '40414243', '5051525354555657', '606162636465666768696a6b6c6d6e6f'].map(h => leafHash(Buffer.from(h, 'hex')))
+    const roots = ['6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d', 'fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125',
+      'aeb6bcfe274b70a14fb067a5e5578264db0fa9b51af5e0ba159158f329e06e77', 'd37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7',
+      '4e3bbb1f7b478dcfe71fb631631519a3bca12c9aefca1612bfce4c13a86264d4', '76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ef',
+      'ddb89be403809e325750d3d263cd78929c2942b7942a34b77e122c9594a74c8c', '5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328']
+    roots.forEach((r, i) => check(Buffer.from(rootOf(leaves, i + 1), 'base64url').toString('hex') === r, `the root of the first ${i + 1} test leaves is wrong`))
+    check(Buffer.from(rootOf([]), 'base64url').toString('hex') === 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'the empty tree\'s root is not SHA-256 of nothing')
+  },
+  merkle_proofs: () => {
+    const N = 33
+    const leaves = [...Array(N).keys()].map(i => leafHash(Buffer.from([i])))
+    const b64 = i => leaves[i].toString('base64url')
+    for (let n = 1; n <= N; n++) {
+      const root = rootOf(leaves, n)
+      for (let i = 0; i < n; i++) {
+        const p = inclusionProof(leaves, i, n)
+        check(verifyInclusion(b64(i), i, n, p, root), `leaf ${i} of ${n} does not verify`)
+        check(!verifyInclusion(b64(i), i, n, p, flip(root)), `leaf ${i} of ${n} verifies against another root`)
+        if (n > 1) check(!verifyInclusion(b64((i + 1) % n), i, n, p, root), `another leaf verifies at ${i} of ${n}`)
+        if (p.length) check(!verifyInclusion(b64(i), i, n, [...p.slice(0, -1), flip(p.at(-1))], root), `a tampered path verifies leaf ${i} of ${n}`)
+        if (p.length) check(!verifyInclusion(b64(i), i, n, p.slice(0, -1), root), `a short path verifies leaf ${i} of ${n}`)
+      }
+      // An interior node passed off as a leaf, with the path above it, must not verify.
+      if (n >= 4) {
+        const inner = rootOf(leaves.slice(0, 2))
+        check(!verifyInclusion(inner, 0, n, inclusionProof(leaves, 0, n).slice(1), root), `an interior node verifies as leaf 0 of ${n}`)
+      }
+      for (let m = 0; m <= n; m++) {
+        const p = consistencyProof(leaves, m, n)
+        check(verifyConsistency(m, n, rootOf(leaves, m), root, p), `${m} → ${n} is not consistent`)
+        if (m > 0 && m < n) {
+          check(!verifyConsistency(m, n, flip(rootOf(leaves, m)), root, p), `${m} → ${n} verifies from another first root`)
+          check(!verifyConsistency(m, n, rootOf(leaves, m), flip(root), p), `${m} → ${n} verifies to another second root`)
+          p.forEach((_, j) => check(!verifyConsistency(m, n, rootOf(leaves, m), root, p.map((h, k) => (k === j ? flip(h) : h))), `${m} → ${n} verifies with element ${j} tampered`))
+          // A tree whose early leaf was rewritten has no honest proof back to the original.
+          const forged = leaves.map((l, k) => (k === m - 1 ? leafHash(Buffer.from('forged')) : l))
+          check(!verifyConsistency(m, n, rootOf(leaves, m), rootOf(forged, n), consistencyProof(forged, m, n)), `${m} → ${n} verifies after leaf ${m - 1} was rewritten`)
+        }
+      }
+    }
+  },
+  merkle_sealed: () => {
+    // Unhashed rows and entries hashed before salting are folded into leaf 0, so no proof exposes their guessable hashes.
+    const list = [{ at: 't0', event: 'unhashed' }]
+    const body = { at: 't1', tool: 'x', prev: '' }
+    list.push({ ...body, hash: sha256(body.prev + JSON.stringify(body)) })
+    const legacy = new Set([list[1].hash])
+    const before = treeOf(list)
+    check(before.sealed === 2 && before.leaves.length === 1, `a log of two unsalted entries makes ${JSON.stringify({ sealed: before.sealed, leaves: before.leaves.length })}`)
+    for (const n of [2, 3, 4]) link(list, { at: `t${n}`, tool: 'x', n })
+    const after = treeOf(list)
+    check(after.sealed === 2 && after.leaves.length === 4 && after.leaves[0].equals(before.leaves[0]), 'appending entries changed the sealed leaf')
+    const seen = []
+    for (let first = 1; first <= 4; first++) for (let second = first; second <= 4; second++) seen.push(...proofAnswer(new URL(`${ISS}${CONSISTENCY_PATH}?first=${first}&second=${second}`), list).body.consistency)
+    for (let i = 0; i < 4; i++) seen.push(proofAnswer(new URL(`${ISS}${INCLUSION_PATH}?leaf_index=${i}&tree_size=4`), list).body.leaf)
+    check(!seen.some(h => legacy.has(h)), 'a proof exposed an unsalted entry\'s hash')
+    for (const q of ['first=2&second=1', 'first=1&second=5', 'first=-1&second=2', 'first=a&second=2']) check(proofAnswer(new URL(`${ISS}${CONSISTENCY_PATH}?${q}`), list).status === 400, `consistency ?${q} was answered`)
+    for (const q of ['leaf_index=4&tree_size=4', 'leaf_index=0&tree_size=5', 'leaf_index=0']) check(proofAnswer(new URL(`${ISS}${INCLUSION_PATH}?${q}`), list).status === 400, `inclusion ?${q} was answered`)
+  },
+  merkle_receipt: async () => {
+    const key = await newKey('test-log-1')
+    const jwks = { keys: [key.publicJwk] }
+    const list = [{ at: 't0', event: 'unhashed' }]
+    for (const n of [1, 2, 3]) link(list, { at: `t${n}`, tool: 'search_context', disclosed: [`i${n}`] })
+    const signed = await checkpointBody(key, ISS, 'disclosures', list)
+    check(signed.sealed === 1 && signed.tree_size === 4 && signed.root === rootOf(treeOf(list).leaves), `the checkpoint's tree claims are ${JSON.stringify(signed)}`)
+    const receipt = { log: 'disclosures', index: 2, ...receiptTree(list, 2, signed), checkpoint: signed.checkpoint }
+    check(receipt.leaf_index === 2, `entry 2 after one sealed row sits at leaf ${receipt.leaf_index}`)
+    for (const n of [4, 5]) link(list, { at: `t${n}`, tool: 'search_context', disclosed: [`i${n}`] })
+    const now = await checkpointBody(key, ISS, 'disclosures', list)
+    check((await verifyLog(list, [receipt], jwks, ISS, 'disclosures')).ok, 'a receipt with an inclusion proof fails the log it came from')
+    const held = await verifyProofs([receipt, signed.checkpoint], now.checkpoint, proofs(list), jwks, ISS)
+    check(held.ok, `a receipt fails, without the log, against a log that only grew: ${held.problems}`)
+
+    const rewritten = []
+    for (const e of [list[0], ...strip(list.slice(1))]) rewritten.length ? link(rewritten, e.at === 't2' ? { ...e, disclosed: [] } : e) : rewritten.push(e)
+    const forged = await checkpointBody(key, ISS, 'disclosures', rewritten)
+    check(!(await verifyProofs([receipt], forged.checkpoint, proofs(rewritten), jwks, ISS)).ok, 'a receipt holds, without the log, against a rewritten one')
+    check(!(await verifyProofs([receipt], forged.checkpoint, proofs(list), jwks, ISS)).ok, 'the honest log\'s proof carries a receipt to a rewritten log\'s root')
+    const fork = await verifyProofs([signed.checkpoint, (await checkpointBody(key, ISS, 'disclosures', rewritten.slice(0, 4))).checkpoint], now.checkpoint, proofs(list), jwks, ISS)
+    check(fork.problems.some(p => /different roots/.test(p)), `two roots for one tree size went unnoticed: ${fork.problems}`)
+    const cut = await checkpointBody(key, ISS, 'disclosures', list.slice(0, 3))
+    check((await verifyProofs([receipt], cut.checkpoint, proofs(list.slice(0, 3)), jwks, ISS)).problems.some(p => /cut short/.test(p)), 'a receipt holds against a log cut short')
+
+    for (const [what, r] of [
+      ['another leaf', { ...receipt, leaf: flip(receipt.leaf) }],
+      ['a tampered path', { ...receipt, inclusion: receipt.inclusion.map(flip) }],
+      ['another leaf index', { ...receipt, leaf_index: 1 }],
+    ]) {
+      check(!(await verifyProofs([r], now.checkpoint, proofs(list), jwks, ISS)).ok, `a receipt with ${what} verifies without the log`)
+      check(!(await verifyLog(list, [r], jwks, ISS, 'disclosures')).ok, `a receipt with ${what} verifies against the log`)
+    }
+    // Checkpoints signed before the tree existed still verify against the log, but not without it.
+    const { sealed, tree_size, root, ...older } = signed
+    const old = await new SignJWT({ ...older, checkpoint: undefined }).setProtectedHeader({ alg: SIGNING_ALG, kid: key.kid, typ: 'log-checkpoint+jwt' }).setIssuer(ISS).setIssuedAt().sign(key.privateKey)
+    check((await verifyLog(list, [old], jwks, ISS, 'disclosures')).ok, 'a checkpoint without tree claims fails the log')
+    check((await verifyProofs([old], now.checkpoint, proofs(list), jwks, ISS)).problems.some(p => /predates the Merkle tree/.test(p)), 'a checkpoint without tree claims passed without the log')
+  },
   chain: s => {
     for (const n of [1, 2, 3]) s.disclose({ owner: 'dana', requester: 'r_x', tool: 'search_context', disclosed: [`i${n}`], request: { content_digest: `sha-256=:${n}:`, token_jti: `j${n}` } })
     check(s.checkDisclosures().ok, `three disclosures do not chain: ${JSON.stringify(s.checkDisclosures())}`)

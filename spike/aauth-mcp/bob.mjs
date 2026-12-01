@@ -5,7 +5,7 @@ import { consoleToken, openBobState, tokenMatches } from './bob-state.mjs'
 import { AGENT, PORTS, PS } from './config.mjs'
 import { decide } from '../../supervisor/decide.mjs'
 import { isMain, json, listen, logger, readBody, short } from './http.mjs'
-import { CHECKPOINT_PATH, checkpointBody } from './checkpoint.mjs'
+import { CHECKPOINT_PATH, CONSISTENCY_PATH, INCLUSION_PATH, checkpointBody, proofAnswer } from './checkpoint.mjs'
 import { agentIdentityKey, logKey } from './keys.mjs'
 import { routeTestHostsToLoopback } from './loopback.mjs'
 import { badResource, issueAuthToken, issuePersonToken, jwks, subjectFor, verifyPresentedToken, verifyResourceToken } from './ps-tokens.mjs'
@@ -337,6 +337,10 @@ async function startPersonServer() {
     if (path === CHECKPOINT_PATH && req.method === 'GET') {
       const body = await checkpointBody(checkpointKey, PS, 'log', state.logEntries())
       return body ? json(res, 200, body, { 'cache-control': 'no-store' }) : json(res, 500, { error: 'log_broken' })
+    }
+    if ((path === CONSISTENCY_PATH || path === INCLUSION_PATH) && req.method === 'GET') {
+      const { status, body } = proofAnswer(url, state.logEntries())
+      return json(res, status, body, { 'cache-control': 'no-store' })
     }
     if (path === '/interact' && req.method === 'GET') return interactPage(res, url)
     if (path.startsWith('/api/')) return api(req, res, url)
