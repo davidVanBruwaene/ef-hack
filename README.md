@@ -82,15 +82,17 @@ Split by area so two people are rarely in the same file.
 
 ## Setup (once)
 
-1. Accept the invite at github.com/davidVanBruwaene/ef-hack/invitations
+1. Accept the invite at github.com/davidVanBruwaene/parley/invitations
 2. Clone and configure:
 
 ```bash
-gh repo clone davidVanBruwaene/ef-hack    # or: git clone git@github.com:davidVanBruwaene/ef-hack.git
-cd ef-hack
+gh repo clone davidVanBruwaene/parley    # or: git clone git@github.com:davidVanBruwaene/parley.git
+cd parley
 git config pull.rebase false              # git pull merges instead of stopping on diverged branches
 cp .env.example .env                      # then put your keys in .env
 ```
+
+A clone made before the rename to `parley` keeps working through GitHub's redirect; to point it at the new name, run `git remote set-url origin https://github.com/davidVanBruwaene/parley`.
 
 ## How we use git
 
